@@ -1,0 +1,32 @@
+[store]
+# Local runtime path. Keep the real value outside version control.
+root = "./local-corpus"
+
+[artifact]
+source_id = "public_exchange_archive"
+revision = "2026-10"
+remote_path = "BTCUSDT/trades-2026-09-01.zip"
+url = "https://example.invalid/BTCUSDT-trades-2026-09-01.zip"
+expected_bytes = 123456
+expected_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+expected_md5 = "00000000000000000000000000000000"
+expected_etag = "publisher-object-id"
+period_start = "2026-09-01"
+period_end_exclusive = "2026-09-02"
+
+[[sealed_ranges]]
+name = "example_protected_block"
+start_inclusive = "2023-10-15"
+end_exclusive = "2023-12-10"
+
+[retry]
+attempts = 5
+base_delay_seconds = 1.0
+maximum_delay_seconds = 30.0
+timeout_seconds = 90.0
+block_bytes = 4194304
+
+[audit]
+max_members = 1000000
+max_uncompressed_bytes = 2199023255552
+max_expansion_ratio = 1000.0

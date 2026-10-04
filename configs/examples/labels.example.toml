@@ -1,0 +1,15 @@
+[labels]
+horizon_ns = 900000000000
+entry_delay_ns = 0
+notional_usd = 1000.0
+barrier_bps = 25.0
+terminal_min_utility_bps = 0.0
+tie_tolerance_bps = 1e-9
+
+[execution]
+entry_fee_rate = 0.0005
+exit_fee_rate = 0.0005
+liquidation_fee_rate = 0.0005
+slippage_bps = 2.0
+max_quote_age_ns = 5000000000
+max_mark_age_ns = 5000000000

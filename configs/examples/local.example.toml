@@ -1,0 +1,4 @@
+[paths]
+# Copy this file to configs/local.toml and replace these placeholders locally.
+data_root = "<local-data-root>"
+output_root = "<local-output-root>"

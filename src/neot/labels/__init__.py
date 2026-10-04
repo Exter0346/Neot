@@ -1,0 +1,53 @@
+"""Execution-aligned labels and stability diagnostics."""
+
+from neot.labels.executable_utility import (
+    ExecutableLabels,
+    ExecutableLabelSpec,
+    FirstPassageLabel,
+    Instrument,
+    LabelContractError,
+    ObservationPrefix,
+    OutcomeKey,
+    OutcomeSide,
+    PassageOutcome,
+    SameFutureOutcomeComparison,
+    TerminalLabel,
+    build_executable_labels,
+    compare_same_future_outcome,
+    utility_bps,
+)
+from neot.labels.stability_audit import (
+    DomainObservation,
+    DomainShiftAudit,
+    LabelPerturbation,
+    LabelStabilityAudit,
+    PerturbationResult,
+    audit_label_stability,
+    audit_temporal_domain_shift,
+    summarize_label_instability,
+)
+
+__all__ = [
+    "DomainObservation",
+    "DomainShiftAudit",
+    "ExecutableLabelSpec",
+    "ExecutableLabels",
+    "FirstPassageLabel",
+    "Instrument",
+    "LabelContractError",
+    "LabelPerturbation",
+    "LabelStabilityAudit",
+    "ObservationPrefix",
+    "OutcomeKey",
+    "OutcomeSide",
+    "PassageOutcome",
+    "PerturbationResult",
+    "SameFutureOutcomeComparison",
+    "TerminalLabel",
+    "audit_label_stability",
+    "audit_temporal_domain_shift",
+    "build_executable_labels",
+    "compare_same_future_outcome",
+    "summarize_label_instability",
+    "utility_bps",
+]

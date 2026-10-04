@@ -1,0 +1,19 @@
+[execution]
+entry_fee_rate = 0.0005
+exit_fee_rate = 0.0005
+liquidation_fee_rate = 0.0005
+slippage_bps = 2.0
+max_quote_age_ns = 5000000000
+max_mark_age_ns = 5000000000
+
+[risk]
+kind = "fixed_fraction"
+margin_fraction = 0.10
+leverage = 1.0
+max_notional_usd = 10000.0
+maintenance_margin_rate = 0.005
+
+[replay]
+starting_equity_usd = 10000.0
+close_open_position_at_end = true
+require_explicit_day_ids = true

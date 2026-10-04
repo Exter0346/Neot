@@ -1,0 +1,11 @@
+[binance]
+rest_base_url = "https://fapi.binance.com"
+websocket_base_url = "wss://fstream.binance.com/ws"
+streams = [
+  "btcusdt@aggTrade",
+  "btcusdt@bookTicker",
+  "btcusdt@depth20@500ms",
+  "btcusdt@markPrice@1s",
+]
+open_interest_symbols = ["BTCUSDT"]
+# Public market-data ingestion does not require API credentials.
