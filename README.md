@@ -150,7 +150,7 @@ hypotheses, datasets, weights, logs, ledgers, and experiment outputs are exclude
 
 ## Proprietary use notice
 
-Copyright (c) 2026 NEOT project owner. All rights reserved.
+Copyright (c) 2026 Exter0346. All rights reserved.
 
 All rights reserved. Source code is provided for portfolio review only. No permission is granted
 to copy, redistribute, modify, sublicense, or use the code without explicit permission from the
