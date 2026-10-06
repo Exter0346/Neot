@@ -12,7 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
-from neot.data.contracts import CausalEvent, Channel, ContractError, JsonValue
+from neot.data.contracts import CausalEvent, Channel, ContractError, JsonValue, TimeBasis
 
 
 class L2ReconstructionError(ContractError):
@@ -31,6 +31,8 @@ class BookObservation:
 
     event_id: str
     event_time_ns: int
+    knowledge_time_ns: int
+    age_ms: float | None
     available: bool
     ready: bool
     reset_required: bool
@@ -80,12 +82,13 @@ def _book_stream_key(event: CausalEvent) -> tuple[str, ...]:
         event.provenance.source_id,
         event.provenance.revision,
         event.provenance.remote_path,
+        event.provenance.time_basis.value,
     )
 
 
 def _book_order_key(event: CausalEvent) -> tuple[object, ...]:
     return (
-        event.exchange_event_time_ns,
+        event.knowledge_time_ns,
         *_book_stream_key(event),
         *_sequence_key(event.source_sequence),
         event.source_order,
@@ -178,6 +181,8 @@ class OrderBookReconstructor:
         self._reset_required = True
         self._last_order: tuple[object, ...] | None = None
         self._last_sequence: int | str | None = None
+        self._stream_identity: tuple[str, ...] | None = None
+        self._last_source_time_ns: int | None = None
 
     def _unavailable(self, event: CausalEvent, reason: str) -> BookObservation:
         self._bids.clear()
@@ -188,6 +193,8 @@ class OrderBookReconstructor:
         return BookObservation(
             event_id=event.event_id,
             event_time_ns=event.exchange_event_time_ns,
+            knowledge_time_ns=event.knowledge_time_ns,
+            age_ms=event.channel_age_ms if self._available else None,
             available=False,
             ready=False,
             reset_required=True,
@@ -207,6 +214,8 @@ class OrderBookReconstructor:
         return BookObservation(
             event_id=event.event_id,
             event_time_ns=event.exchange_event_time_ns,
+            knowledge_time_ns=event.knowledge_time_ns,
+            age_ms=event.channel_age_ms if self._available else None,
             available=True,
             ready=True,
             reset_required=False,
@@ -236,13 +245,28 @@ class OrderBookReconstructor:
 
         if event.channel not in {Channel.BOOK_SNAPSHOT, Channel.BOOK_DELTA}:
             raise L2ReconstructionError("order-book reconstructor accepts L2 events only")
+        identity = _book_stream_key(event)
+        if self._stream_identity is not None and identity != self._stream_identity:
+            raise L2ReconstructionError("incremental book cannot mix canonical streams")
+        if (
+            event.provenance.time_basis is TimeBasis.OBSERVED_TIME
+            and event.channel_available
+            and self._last_source_time_ns is not None
+            and event.exchange_event_time_ns < self._last_source_time_ns
+        ):
+            raise L2ReconstructionError("late L2 source event cannot revise accepted state")
         order = _book_order_key(event)
         if self._last_order is not None and order <= self._last_order:
             raise L2ReconstructionError("L2 events must be observed in strict causal order")
+        self._stream_identity = identity
         self._last_order = order
+        if event.channel_available:
+            self._last_source_time_ns = event.exchange_event_time_ns
 
         if event.gap_before or event.reset_required or not event.channel_available:
             return self._unavailable(event, "explicit_gap_or_unavailable")
+        if not event.channel_ready:
+            return self._unavailable(event, "available_not_ready_requires_snapshot")
         if event.payload is None:
             raise L2ReconstructionError("available L2 event requires payload")
 

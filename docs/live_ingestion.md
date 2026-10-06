@@ -11,6 +11,8 @@ orders, authenticate, read private account data, or write directly to a feature 
 - `OpenInterestPoller` converts `/fapi/v1/openInterest` responses into canonical events.
 - `EventSink` is the only downstream dependency.
 - Every emitted item is a canonical `CausalEvent`.
+- Observed events publish on knowledge time and retain exchange timestamps for diagnostics.
+- Mark-price payloads expose executable `mark_price`; index price remains a separate channel.
 
 The optional `websockets` package is imported lazily. Importing `neot` or using REST does not
 require the live extra.
@@ -22,6 +24,8 @@ require the live extra.
 - A depth delta without a valid snapshot produces an unavailable/reset event.
 - A depth sequence gap invalidates the stream; later deltas are suppressed until a new complete
   snapshot.
+- Snapshot/delta state is bound to exchange, market, symbol, source, revision, and logical path;
+  one stream cannot recover another stream's invalid book.
 - Stale markers retain the original stream identity, carry `payload=None`, and cannot become
   ready. Stateless channels recover on the next valid event; depth and OI history require a new
   valid snapshot/point.

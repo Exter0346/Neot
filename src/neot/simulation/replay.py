@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from neot.data.canonical_events import sort_causal
+from neot.data.canonical_events import sort_causal, validate_consumed_streams
 from neot.data.contracts import CausalEvent, Channel, JsonValue, MarketType
 
 NANOSECONDS_PER_DAY = 86_400_000_000_000
@@ -429,13 +429,16 @@ class ReplayEngine:
         utc_day_ids: Iterable[int] | None,
     ) -> ReplayResult:
         ordered_events = sort_causal(events)
+        validate_consumed_streams(
+            ordered_events, frozenset({Channel.BOOK_TICKER, Channel.MARK_PRICE})
+        )
         ordered_signals = _sort_signals(signals)
         _require_unique_signal_ids(ordered_signals)
         if self.replay.require_explicit_day_ids and utc_day_ids is None:
             raise ReplayContractError("official replay requires explicit UTC day ids")
 
         days = _resolve_days(ordered_events, ordered_signals, utc_day_ids)
-        timeline_values = {event.exchange_event_time_ns for event in ordered_events} | {
+        timeline_values = {event.knowledge_time_ns for event in ordered_events} | {
             signal.timestamp_ns for signal in ordered_signals
         }
         if self.replay.max_holding_ns is not None:
@@ -449,7 +452,7 @@ class ReplayEngine:
 
         events_by_time: dict[int, list[CausalEvent]] = {}
         for event in ordered_events:
-            events_by_time.setdefault(event.exchange_event_time_ns, []).append(event)
+            events_by_time.setdefault(event.knowledge_time_ns, []).append(event)
         signals_by_time: dict[int, list[Signal]] = {}
         for signal in ordered_signals:
             signals_by_time.setdefault(signal.timestamp_ns, []).append(signal)
@@ -799,7 +802,7 @@ def executable_quote_from_event(event: CausalEvent) -> ExecutableQuote:
         event.exchange,
         event.market_type,
         event.canonical_symbol,
-        event.exchange_event_time_ns,
+        event.knowledge_time_ns,
         bid,
         ask,
     )
@@ -814,7 +817,7 @@ def _mark_from_event(event: CausalEvent) -> _TimedMark:
         raise ReplayContractError("ready MARK_PRICE event requires payload")
     value = _payload_number(event.payload, "mark_price")
     _require_finite_positive("mark_price", value)
-    return _TimedMark(value, event.exchange_event_time_ns, _age_ns(event))
+    return _TimedMark(value, event.knowledge_time_ns, _age_ns(event))
 
 
 def _payload_number(payload: dict[str, JsonValue], name: str) -> float:
@@ -887,7 +890,7 @@ def _resolve_days(
     utc_day_ids: Iterable[int] | None,
 ) -> tuple[int, ...]:
     if utc_day_ids is None:
-        values = {event.exchange_event_time_ns // NANOSECONDS_PER_DAY for event in events} | {
+        values = {event.knowledge_time_ns // NANOSECONDS_PER_DAY for event in events} | {
             signal.timestamp_ns // NANOSECONDS_PER_DAY for signal in signals
         }
     else:

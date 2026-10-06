@@ -38,7 +38,8 @@ The canonical implementation now enforces:
 
 1. fixed observation population independent of labels/horizons;
 2. explicit availability, readiness, age, gap, reset, and missingness masks;
-3. deterministic exchange-event-time ordering without receive-time look-ahead;
+3. explicit historical-event-time or observed knowledge-time ordering without receive-time
+   look-ahead;
 4. closed-candle availability checks;
 5. prefix-invariance under future-suffix perturbation;
 6. content-bound caches that detect same-row-count corruption;

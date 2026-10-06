@@ -11,9 +11,10 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 
 from neot.data.canonical_events import causal_order_key, stream_key
-from neot.data.contracts import CausalEvent, Channel, ContractError
+from neot.data.contracts import CausalEvent, Channel, ContractError, TimeBasis
 
 
 class FlowReconstructionError(ContractError):
@@ -135,8 +136,13 @@ def reconstruct_flow(events: Iterable[CausalEvent]) -> FlowReconstruction:
     unique: dict[tuple[tuple[str, ...], str], FlowTrade] = {}
     duplicates = 0
     expected_stream: tuple[str, ...] | None = None
+    expected_basis: TimeBasis | None = None
     for event in rows:
         trade = _trade_from_event(event)
+        if expected_basis is None:
+            expected_basis = event.provenance.time_basis
+        elif expected_basis is not event.provenance.time_basis:
+            raise FlowReconstructionError("one FLOW stream cannot mix time bases")
         current_stream = stream_key(event)
         if expected_stream is None:
             expected_stream = current_stream
@@ -149,9 +155,16 @@ def reconstruct_flow(events: Iterable[CausalEvent]) -> FlowReconstruction:
             continue
         if _economic_fingerprint(prior) != _economic_fingerprint(trade):
             raise FlowReconstructionError(f"conflicting duplicate trade_id {trade.trade_id!r}")
+        if causal_order_key(trade.event) < causal_order_key(prior.event):
+            unique[identity] = trade
         duplicates += 1
 
     trades = sorted(unique.values(), key=lambda trade: causal_order_key(trade.event))
+    if expected_basis is TimeBasis.OBSERVED_TIME and any(
+        right.event.exchange_event_time_ns < left.event.exchange_event_time_ns
+        for left, right in pairwise(trades)
+    ):
+        raise FlowReconstructionError("late trade source event cannot revise accepted state")
     event_ids: set[str] = set()
     source_orders: set[tuple[tuple[str, ...], int]] = set()
     for trade in trades:
@@ -187,7 +200,7 @@ def aggregate_flow(
         raise ValueError("FLOW range must be divisible by interval_ns")
     buckets: list[list[FlowTrade]] = [[] for _ in range((end_ns - start_ns) // interval_ns)]
     for trade in reconstruction.trades:
-        timestamp = trade.event.exchange_event_time_ns
+        timestamp = trade.event.knowledge_time_ns
         if start_ns <= timestamp < end_ns:
             buckets[(timestamp - start_ns) // interval_ns].append(trade)
 

@@ -17,11 +17,13 @@ from neot.data.canonical_events import build_event
 from neot.data.contracts import (
     CausalEvent,
     Channel,
+    ContractError,
     JsonValue,
     MarketType,
     Provenance,
     QualityFlags,
     ReplayQuality,
+    TimeBasis,
 )
 from neot.ingestion.reconnect import AsyncSleep, BackoffPolicy
 
@@ -195,6 +197,7 @@ def _live_provenance(
         remote_path=remote_path,
         sha256=canonical_digest(material),
         raw_row_index=source_order,
+        time_basis=TimeBasis.OBSERVED_TIME,
     )
 
 
@@ -208,6 +211,8 @@ def stale_event_from(
 ) -> CausalEvent:
     """Create an explicit unavailable/reset marker for a stale live channel."""
 
+    if observed_at_ns < template.knowledge_time_ns:
+        raise ContractError("stale detection precedes template knowledge")
     marker = {
         "template_event_id": template.event_id,
         "observed_at_ns": observed_at_ns,
@@ -231,6 +236,7 @@ def stale_event_from(
             raw_row_index=source_order,
             contract_multiplier=template.provenance.contract_multiplier,
             tick_size=template.provenance.tick_size,
+            time_basis=TimeBasis.OBSERVED_TIME,
         ),
         payload=None,
         available=False,

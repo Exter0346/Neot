@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from neot.data.canonical_events import sort_causal
+from neot.data.canonical_events import sort_causal, validate_consumed_streams
 from neot.data.contracts import CausalEvent, Channel, MarketType
 from neot.simulation.replay import (
     ExecutableQuote,
@@ -180,7 +180,16 @@ class _QuoteRecord:
 class _QuoteTape:
     def __init__(self, events: Iterable[CausalEvent], instrument: Instrument) -> None:
         records: list[_QuoteRecord] = []
-        for event in sort_causal(events):
+        ordered = sort_causal(events)
+        consumed = [
+            event
+            for event in ordered
+            if event.exchange == instrument.exchange
+            and event.market_type is instrument.market_type
+            and event.canonical_symbol == instrument.canonical_symbol
+        ]
+        validate_consumed_streams(consumed, frozenset({Channel.BOOK_TICKER}))
+        for event in ordered:
             if (
                 event.exchange != instrument.exchange
                 or event.market_type is not instrument.market_type
@@ -194,9 +203,7 @@ class _QuoteTape:
                 or event.reset_required
                 or event.gap_before
             ):
-                records.append(
-                    _QuoteRecord(event.exchange_event_time_ns, None, None, event.event_id)
-                )
+                records.append(_QuoteRecord(event.knowledge_time_ns, None, None, event.event_id))
                 continue
             try:
                 quote = executable_quote_from_event(event)
@@ -205,9 +212,7 @@ class _QuoteTape:
             if event.channel_age_ms is None:
                 raise LabelContractError("ready quote requires explicit channel_age_ms")
             age_ns = int(event.channel_age_ms * 1_000_000.0)
-            records.append(
-                _QuoteRecord(event.exchange_event_time_ns, quote, age_ns, event.event_id)
-            )
+            records.append(_QuoteRecord(event.knowledge_time_ns, quote, age_ns, event.event_id))
         if not records:
             raise LabelContractError("no canonical BOOK_TICKER events for instrument")
         self._records = tuple(records)

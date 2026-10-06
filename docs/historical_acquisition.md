@@ -36,6 +36,9 @@ proven.
 - Content objects and logical quality files are independent atomic copies. Mutable quarantine or
   logical paths cannot mutate the content-addressed object through a hardlink.
 - Promotion receipts and the catalog contain relative keys, not local absolute paths.
+- Relative keys are validated with portable Windows/POSIX lexical rules, and every materialized
+  path is resolved beneath its owned root before use; drive, UNC/device, traversal, reserved-name,
+  and existing junction/symlink escapes fail closed.
 - A `SealedRangeGuard` runs before download and again before promotion. With protected ranges
   configured, an artifact whose period cannot be resolved is rejected.
 
@@ -48,6 +51,8 @@ proven.
   semantics belong to later validators.
 - Atomicity is process-local for the catalog; multi-process writers require an external lock or
   single-writer orchestration.
+- Resolved containment assumes an owned directory tree; it cannot prevent another process from
+  replacing an ancestor after validation.
 - HTTP resume currently supports identity/range validation, not parallel chunk downloading.
 
 ## Minimal API

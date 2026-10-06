@@ -24,7 +24,7 @@ silently removed observation.
 At decision time `t`:
 
 - FLOW is aggregated over the right-open interval `[t - interval, t)`;
-- L2 uses the latest reconstructed observation whose event time is strictly less than `t`;
+- L2 uses the latest reconstructed observation whose knowledge time is strictly less than `t`;
 - stale, reset, unavailable, or unready L2 is represented as unavailable;
 - events at `t` and all future events are excluded from the row at `t`.
 
@@ -34,9 +34,13 @@ FLOW and L2 are never parsed or reconstructed inside the panel. Inputs are conte
 
 ## Fixed feature contract
 
-The V1 whitelist contains explicit FLOW/L2 masks plus bounded aggregates and top-of-book state.
+The V2 whitelist contains explicit FLOW/L2 masks plus bounded aggregates and top-of-book state.
 The exact order is exported as `FEATURE_WHITELIST` and validated on every row and serialized
 artifact. Extra or missing fields fail closed.
+
+`PanelContract.time_basis` must match every contributing stream. Panel rows preserve propagated
+channel age; an available-but-unready delta invalidates L2 until a complete valid snapshot
+restores the same bound stream identity.
 
 Missing numeric values are `None`. Numeric zero remains a valid observed value—for example,
 balanced signed FLOW can be exactly zero while `flow_available` is true.

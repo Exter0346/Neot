@@ -8,7 +8,7 @@ from neot.data.contracts import SCHEMA_VERSION, Channel
 
 def test_schema_matches_runtime_contract() -> None:
     path = (
-        Path(__file__).parents[2] / "src" / "neot" / "schemas" / "neot_causal_market_v1.schema.json"
+        Path(__file__).parents[2] / "src" / "neot" / "schemas" / "neot_causal_market_v2.schema.json"
     )
     schema = json.loads(path.read_text(encoding="utf-8"))
     assert schema["properties"]["schema_version"]["const"] == SCHEMA_VERSION

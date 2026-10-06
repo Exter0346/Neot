@@ -9,8 +9,9 @@ import platform
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from neot.data.path_safety import contained_path, portable_relative_key
 from neot.storage.durable_writer import atomic_write_json
 
 
@@ -47,12 +48,20 @@ def canonical_digest(value: object) -> str:
 
 
 def _safe_relative(value: str) -> str:
-    path = PurePosixPath(value.replace("\\", "/"))
-    if path.is_absolute() or not path.parts or any(part in {"", ".", ".."} for part in path.parts):
-        raise CacheIntegrityError("cache artifact path must be safe and relative")
-    if path.as_posix() in _RESERVED_CACHE_NAMES:
+    try:
+        safe = portable_relative_key(value)
+    except ValueError as error:
+        raise CacheIntegrityError(str(error)) from error
+    if safe in _RESERVED_CACHE_NAMES:
         raise CacheIntegrityError("cache artifact path is reserved metadata")
-    return path.as_posix()
+    return safe
+
+
+def _contained(root: Path, key: str) -> Path:
+    try:
+        return contained_path(root, key)
+    except ValueError as error:
+        raise CacheIntegrityError(str(error)) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,7 +244,7 @@ def validate_cache_directory(
     if len(names) != len(set(names)):
         raise CacheIntegrityError("cache receipt contains duplicate outputs")
     for artifact in outputs:
-        output = path / Path(artifact.logical_name)
+        output = _contained(path, artifact.logical_name)
         if not output.is_file():
             raise CacheIntegrityError(f"missing cached output {artifact.logical_name}")
         actual = fingerprint_file(
@@ -254,8 +263,8 @@ class CacheTransaction:
     def __init__(self, root: Path, identity: CacheIdentity) -> None:
         self.root = root
         self.identity = identity
-        self.final_path = root / identity.digest
-        self.partial_path = root / f".{identity.digest}.partial"
+        self.final_path = _contained(root, identity.digest)
+        self.partial_path = _contained(root, f".{identity.digest}.partial")
         root.mkdir(parents=True, exist_ok=True)
         if self.final_path.exists() and self.partial_path.exists():
             raise CacheIntegrityError("committed and partial cache coexist")
@@ -286,7 +295,7 @@ class CacheTransaction:
         if self.state is CacheState.COMMITTED:
             raise CacheIntegrityError("committed cache is immutable")
         safe = _safe_relative(relative_path)
-        target = self.partial_path / Path(safe)
+        target = _contained(self.partial_path, safe)
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 
@@ -306,7 +315,7 @@ class CacheTransaction:
             return validate_cache_directory(self.final_path, self.identity)
         artifacts = tuple(
             fingerprint_file(
-                self.partial_path / Path(_safe_relative(name)),
+                _contained(self.partial_path, _safe_relative(name)),
                 logical_name=_safe_relative(name),
                 row_count=row_count,
             )

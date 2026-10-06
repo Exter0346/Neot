@@ -95,13 +95,14 @@ async def test_open_interest_polling_emits_canonical_event_not_silent_zero() -> 
 @pytest.mark.asyncio
 async def test_open_interest_stale_transition_is_channel_local_and_once_only() -> None:
     times = iter([1_000_000_000, 40_000_000_000, 50_000_000_000, 60_000_000_000])
+    receipts = iter([1_000_000_000, 60_000_000_000, 61_000_000_000])
     sink = Sink()
     poller = OpenInterestPoller(
         BinanceRestClient(
             transport=FakeTransport([{"symbol": "BTCUSDT", "openInterest": "1", "time": 1000}])
         ),
         sink,
-        clock_ns=lambda: 60_000_000_000,
+        clock_ns=lambda: next(receipts),
         monotonic_ns=lambda: next(times),
         stale_after_seconds=30.0,
     )
@@ -114,14 +115,14 @@ async def test_open_interest_stale_transition_is_channel_local_and_once_only() -
     assert await poller.emit_stale_if_needed() == ()
     transport = poller.client.transport
     assert isinstance(transport, FakeTransport)
-    transport.responses.append({"symbol": "BTCUSDT", "openInterest": "2", "time": 2000})
+    transport.responses.append({"symbol": "BTCUSDT", "openInterest": "2", "time": 61000})
     recovered = await poller.poll_once("BTCUSDT")
     assert recovered.quality.snapshot_complete is True
     window = OpenInterestWindow()
     window.observe(first, 1.0)
     window.observe(stale[0], None)
     window.observe(recovered, 2.0)
-    assert window.snapshot(as_of_ns=2_000_000_000, stale_after_ms=1).require() == 2.0
+    assert window.snapshot(as_of_ns=61_000_000_000, stale_after_ms=1).require() == 2.0
 
 
 @pytest.mark.asyncio

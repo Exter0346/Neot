@@ -1,0 +1,456 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "neot://contracts/causal-market/v1",
+  "title": "NEOT causal market event envelope v2",
+  "description": "Availability, readiness, age, gap and reset are explicit. Missing payloads are null, never numeric zero.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "exchange",
+    "market_type",
+    "canonical_symbol",
+    "exchange_symbol",
+    "exchange_event_time_ns",
+    "source_time_ns",
+    "receive_time_ns",
+    "source_sequence",
+    "previous_source_sequence",
+    "source_order",
+    "channel",
+    "channel_available",
+    "channel_ready",
+    "channel_age_ms",
+    "gap_before",
+    "reset_required",
+    "quality",
+    "provenance",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "neot_causal_market/v2"
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "exchange": {
+      "type": "string",
+      "minLength": 1
+    },
+    "market_type": {
+      "enum": [
+        "spot",
+        "perpetual",
+        "dated_future",
+        "inverse_perpetual",
+        "unknown"
+      ]
+    },
+    "canonical_symbol": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]+$"
+    },
+    "exchange_symbol": {
+      "type": "string",
+      "minLength": 1
+    },
+    "exchange_event_time_ns": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "source_time_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "receive_time_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "source_sequence": {
+      "type": [
+        "integer",
+        "string",
+        "null"
+      ]
+    },
+    "previous_source_sequence": {
+      "type": [
+        "integer",
+        "string",
+        "null"
+      ]
+    },
+    "source_order": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "channel": {
+      "enum": [
+        "trade",
+        "book_snapshot",
+        "book_delta",
+        "book_ticker",
+        "order_event",
+        "funding",
+        "open_interest",
+        "liquidation",
+        "mark_price",
+        "index_price",
+        "premium",
+        "long_short_ratio",
+        "taker_ratio",
+        "candle",
+        "market_state"
+      ]
+    },
+    "channel_available": {
+      "type": "boolean"
+    },
+    "channel_ready": {
+      "type": "boolean"
+    },
+    "channel_age_ms": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "gap_before": {
+      "type": "boolean"
+    },
+    "reset_required": {
+      "type": "boolean"
+    },
+    "quality": {
+      "$ref": "#/$defs/quality"
+    },
+    "provenance": {
+      "$ref": "#/$defs/provenance"
+    },
+    "payload": {
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "channel_available": {
+            "const": false
+          }
+        },
+        "required": [
+          "channel_available"
+        ]
+      },
+      "then": {
+        "properties": {
+          "channel_ready": {
+            "const": false
+          },
+          "channel_age_ms": {
+            "type": "null"
+          },
+          "payload": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "channel_available": {
+            "const": true
+          }
+        },
+        "required": [
+          "channel_available"
+        ]
+      },
+      "then": {
+        "properties": {
+          "channel_age_ms": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "channel_ready": {
+            "const": true
+          }
+        },
+        "required": [
+          "channel_ready"
+        ]
+      },
+      "then": {
+        "properties": {
+          "channel_available": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "gap_before": {
+            "const": true
+          }
+        },
+        "required": [
+          "gap_before"
+        ]
+      },
+      "then": {
+        "properties": {
+          "reset_required": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reset_required": {
+            "const": true
+          }
+        },
+        "required": [
+          "reset_required"
+        ]
+      },
+      "then": {
+        "properties": {
+          "channel_available": {
+            "const": false
+          },
+          "channel_ready": {
+            "const": false
+          },
+          "channel_age_ms": {
+            "type": "null"
+          },
+          "payload": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "channel": {
+            "const": "candle"
+          }
+        },
+        "required": [
+          "channel"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "window_start_ns",
+              "window_end_ns"
+            ],
+            "properties": {
+              "window_start_ns": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "window_end_ns": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provenance": {
+            "properties": {
+              "time_basis": {
+                "const": "observed_time"
+              }
+            },
+            "required": [
+              "time_basis"
+            ]
+          }
+        },
+        "required": [
+          "provenance"
+        ]
+      },
+      "then": {
+        "properties": {
+          "receive_time_ns": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "receive_time_ns"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_complete",
+        "replay_quality",
+        "crossed",
+        "locked",
+        "row_excluded",
+        "missing_update_rate",
+        "missing_delete_rate",
+        "clock_drift_ms",
+        "notes"
+      ],
+      "properties": {
+        "snapshot_complete": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "replay_quality": {
+          "enum": [
+            "pass",
+            "canonicalized",
+            "degraded",
+            "fail",
+            "not_applicable"
+          ]
+        },
+        "crossed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "locked": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "row_excluded": {
+          "type": "boolean"
+        },
+        "missing_update_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "missing_delete_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "clock_drift_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_id",
+        "revision",
+        "remote_path",
+        "sha256",
+        "raw_row_index",
+        "contract_multiplier",
+        "tick_size",
+        "time_basis"
+      ],
+      "properties": {
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "remote_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "raw_row_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contract_multiplier": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "tick_size": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "time_basis": {
+          "enum": [
+            "historical_event_time",
+            "observed_time"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -24,10 +24,10 @@ from neot.data.cache_identity import (
 )
 from neot.data.causal_flow import aggregate_flow, reconstruct_flow
 from neot.data.causal_l2 import BookObservation, reconstruct_l2
-from neot.data.contracts import CausalEvent, Channel, ContractError
+from neot.data.contracts import CausalEvent, Channel, ContractError, TimeBasis
 from neot.storage.durable_writer import atomic_write_json
 
-PANEL_SCHEMA_VERSION = "neot_causal_panel/v1"
+PANEL_SCHEMA_VERSION = "neot_causal_panel/v2"
 
 FEATURE_WHITELIST = (
     "flow_available",
@@ -107,8 +107,11 @@ class PanelContract:
     interval_ns: int
     l2_stale_after_ns: int
     schema_version: str = PANEL_SCHEMA_VERSION
+    time_basis: TimeBasis = TimeBasis.HISTORICAL_EVENT_TIME
 
     def __post_init__(self) -> None:
+        if not isinstance(self.time_basis, TimeBasis):
+            raise CausalPanelError("panel requires an explicit TimeBasis")
         if self.schema_version != PANEL_SCHEMA_VERSION:
             raise CausalPanelError("unsupported panel schema_version")
         if not self.dataset_role:
@@ -146,6 +149,7 @@ class PanelContract:
             "end_ns": self.end_ns,
             "interval_ns": self.interval_ns,
             "l2_stale_after_ns": self.l2_stale_after_ns,
+            "time_basis": self.time_basis.value,
             "feature_whitelist": list(FEATURE_WHITELIST),
         }
 
@@ -410,7 +414,10 @@ def _apply_l2(
 ) -> None:
     if observation is None or not observation.available or not observation.ready:
         return
-    age_ns = decision_time_ns - observation.event_time_ns
+    elapsed_ns = decision_time_ns - observation.knowledge_time_ns
+    if observation.age_ms is None:
+        raise CausalPanelError("ready L2 observation requires declared age")
+    age_ns = observation.age_ms * 1_000_000 + elapsed_ns
     if age_ns < 0 or age_ns > stale_after_ns:
         return
     if observation.bids is None or observation.asks is None:
@@ -453,6 +460,12 @@ def build_causal_panel(
     for symbol in contract.expected_symbols:
         pair = streams[symbol]
         pair.validate(symbol)
+        if any(
+            event.provenance.time_basis is not contract.time_basis
+            for stream in (pair.flow, pair.l2)
+            for event in stream.events
+        ):
+            raise CausalPanelError("panel streams must match the contract time basis")
         flow_windows = aggregate_flow(
             reconstruct_flow(pair.flow.events),
             start_ns=contract.start_ns,
@@ -465,7 +478,7 @@ def build_causal_panel(
         for decision_time_ns, flow in zip(contract.decision_times, flow_windows, strict=True):
             while (
                 l2_index < len(l2_observations)
-                and l2_observations[l2_index].event_time_ns < decision_time_ns
+                and l2_observations[l2_index].knowledge_time_ns < decision_time_ns
             ):
                 latest_l2 = l2_observations[l2_index]
                 l2_index += 1

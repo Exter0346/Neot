@@ -17,6 +17,7 @@ from neot.data.contracts import (
     QualityFlags,
     ReplayQuality,
     SourceSequence,
+    TimeBasis,
 )
 
 
@@ -46,10 +47,10 @@ def stream_key(event: CausalEvent) -> tuple[str, ...]:
 
 
 def causal_order_key(event: CausalEvent) -> tuple[object, ...]:
-    """A total deterministic order that never uses receive time."""
+    """Order by the explicit historical or observed knowledge clock, then source identity."""
 
     return (
-        event.exchange_event_time_ns,
+        event.knowledge_time_ns,
         *stream_key(event),
         *_sequence_key(event.source_sequence),
         event.source_order,
@@ -65,10 +66,14 @@ def sort_causal(events: Iterable[CausalEvent]) -> list[CausalEvent]:
     if len(ids) != len(set(ids)):
         raise ContractError("duplicate event_id in causal stream")
     rows.sort(key=causal_order_key)
+    time_bases: dict[tuple[str, ...], TimeBasis] = {}
     seen_orders: set[tuple[tuple[str, ...], int]] = set()
     seen_sequences: set[tuple[tuple[str, ...], SourceSequence]] = set()
     for event in rows:
         key = stream_key(event)
+        previous_basis = time_bases.setdefault(key, event.provenance.time_basis)
+        if event.provenance.time_basis is not previous_basis:
+            raise ContractError("one logical stream cannot mix time bases")
         order_identity = (key, event.source_order)
         if order_identity in seen_orders:
             raise ContractError("duplicate source_order within a causal stream")
@@ -81,14 +86,52 @@ def sort_causal(events: Iterable[CausalEvent]) -> list[CausalEvent]:
     return rows
 
 
+def validate_consumed_streams(events: Iterable[CausalEvent], channels: frozenset[Channel]) -> None:
+    """Reject ambiguous state sources and incompatible clocks per consumed instrument.
+
+    Separate channels may use separate paths, but each instrument/channel has exactly
+    one source/revision/path. Consumers have no implicit source-selection policy.
+    """
+    sources: dict[tuple[str, ...], tuple[str, ...]] = {}
+    clocks: dict[tuple[str, ...], TimeBasis] = {}
+    for event in events:
+        if event.channel not in channels:
+            continue
+        instrument = (event.exchange, event.market_type.value, event.canonical_symbol)
+        key = (*instrument, event.channel.value)
+        source = (
+            event.provenance.source_id,
+            event.provenance.revision,
+            event.provenance.remote_path,
+        )
+        if sources.setdefault(key, source) != source:
+            raise ContractError("ambiguous consumed instrument/channel source")
+        if (
+            clocks.setdefault(instrument, event.provenance.time_basis)
+            is not event.provenance.time_basis
+        ):
+            raise ContractError("consumed instrument channels cannot mix time bases")
+
+
 def deterministic_event_id(
     *,
     provenance: Provenance,
     channel: Channel,
     exchange_event_time_ns: int,
     payload: Mapping[str, JsonValue] | None,
+    receive_time_ns: int | None = None,
 ) -> str:
+    observed = provenance.time_basis is TimeBasis.OBSERVED_TIME
+    if observed and receive_time_ns is None:
+        raise ContractError("observed_time event requires receive_time_ns")
     material = {
+        "time_basis": provenance.time_basis.value,
+        "knowledge_time_ns": max(exchange_event_time_ns, receive_time_ns)
+        if observed and receive_time_ns is not None
+        else exchange_event_time_ns,
+        "source_id": provenance.source_id,
+        "source_revision": provenance.revision,
+        "source_remote_path": provenance.remote_path,
         "source_sha256": provenance.sha256,
         "raw_row_index": provenance.raw_row_index,
         "channel": channel.value,
@@ -133,6 +176,7 @@ def build_event(
         channel=channel,
         exchange_event_time_ns=exchange_event_time_ns,
         payload=clean_payload,
+        receive_time_ns=receive_time_ns,
     )
     return CausalEvent(
         event_id=event_id,
@@ -267,4 +311,5 @@ __all__ = [
     "gap_event",
     "sort_causal",
     "stream_key",
+    "validate_consumed_streams",
 ]

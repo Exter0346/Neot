@@ -22,6 +22,7 @@ from neot.data.acquisition.http import (
     download_to_quarantine,
     sha256_file,
 )
+from neot.data.path_safety import contained_path
 from neot.storage.durable_writer import atomic_write_json
 
 
@@ -71,11 +72,11 @@ class ContentAddressedStore:
         self.root = root
         self.guard = guard
         self.layout = layout or StoreLayout()
-        self.quarantine_root = root / self.layout.quarantine
-        self.object_root = root / self.layout.objects
-        self.quality_root = root / self.layout.quality
-        self.receipt_root = root / self.layout.receipts
-        self.catalog = AtomicCatalog(root / self.layout.catalog)
+        self.quarantine_root = contained_path(root, self.layout.quarantine)
+        self.object_root = contained_path(root, self.layout.objects)
+        self.quality_root = contained_path(root, self.layout.quality)
+        self.receipt_root = contained_path(root, self.layout.receipts)
+        self.catalog = AtomicCatalog(contained_path(root, self.layout.catalog))
 
     def initialize(self) -> None:
         for path in (
@@ -87,15 +88,14 @@ class ContentAddressedStore:
             path.mkdir(parents=True, exist_ok=True)
 
     def quarantine_path(self, artifact: ArtifactDescriptor) -> Path:
-        return (
-            self.quarantine_root
-            / safe_relative_path(artifact.source_id)
-            / safe_relative_path(artifact.revision)
-            / safe_relative_path(artifact.remote_path)
+        key = "/".join(
+            str(safe_relative_path(value)).replace("\\", "/")
+            for value in (artifact.source_id, artifact.revision, artifact.remote_path)
         )
+        return contained_path(self.quarantine_root, key)
 
     def receipt_path(self, kind: str, artifact: ArtifactDescriptor) -> Path:
-        return self.root / safe_relative_path(receipt_key(kind, artifact))
+        return contained_path(self.root, receipt_key(kind, artifact))
 
     def write_audit_receipt(
         self,
@@ -103,7 +103,7 @@ class ContentAddressedStore:
         audit: AuditResult,
     ) -> Path:
         key = receipt_key("audit", artifact)
-        path = self.root / safe_relative_path(key)
+        path = contained_path(self.root, key)
         payload = {
             "schema": "neot_acquisition_audit_receipt/v1",
             "identity": artifact.identity,
@@ -152,7 +152,7 @@ class ContentAddressedStore:
             raise PromotionError("quarantine content changed after audit")
 
         object_relative = Path(self.layout.objects) / audit.sha256[:2] / audit.sha256
-        object_path = self.root / object_relative
+        object_path = contained_path(self.root, object_relative.as_posix())
         object_created = self._copy_atomic_verified(source, object_path, audit.sha256)
 
         quality_relative = (
@@ -161,7 +161,7 @@ class ContentAddressedStore:
             / safe_relative_path(artifact.revision)
             / safe_relative_path(artifact.remote_path)
         )
-        quality_path = self.root / quality_relative
+        quality_path = contained_path(self.root, quality_relative.as_posix())
         if quality_path.exists():
             if sha256_file(quality_path) != audit.sha256:
                 raise PromotionError("logical quality path already points to different content")
@@ -188,9 +188,7 @@ class ContentAddressedStore:
             "entry": asdict(entry),
             "object_created": object_created,
         }
-        atomic_write_json(
-            self.root / safe_relative_path(promotion_key), receipt_payload, pretty=True
-        )
+        atomic_write_json(contained_path(self.root, promotion_key), receipt_payload, pretty=True)
         catalog_changed = self.catalog.record(entry)
         return PromotionResult(
             state="promoted" if catalog_changed else "already_promoted",

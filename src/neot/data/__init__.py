@@ -63,6 +63,7 @@ from neot.data.contracts import (
     Provenance,
     QualityFlags,
     ReplayQuality,
+    TimeBasis,
 )
 from neot.data.semantic_coverage import (
     CoverageRecord,
@@ -111,6 +112,7 @@ __all__ = [
     "ReplayQuality",
     "SemanticIdentity",
     "SymbolStreams",
+    "TimeBasis",
     "aggregate_flow",
     "build_cache_identity",
     "build_candle_event",

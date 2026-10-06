@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from neot.data.canonical_events import causal_order_key
-from neot.data.contracts import CausalEvent, Channel, ContractError
+from neot.data.contracts import CausalEvent, Channel, ContractError, TimeBasis
 
 T = TypeVar("T")
 
@@ -60,10 +60,12 @@ class Observation(Generic[T]):
 class _StreamState:
     last_key: tuple[object, ...] | None = None
     last_event_time_ns: int | None = None
+    declared_age_ms: float | None = None
     available: bool = False
     ready: bool = False
     reset_required: bool = False
     gaps: int = 0
+    time_basis: TimeBasis | None = None
 
 
 class AvailabilityTracker:
@@ -86,16 +88,21 @@ class AvailabilityTracker:
             family,
             event.provenance.source_id,
             event.provenance.revision,
+            event.provenance.remote_path,
         )
 
     def observe(self, event: CausalEvent) -> Availability:
         key = self._state_key(event)
         state = self._states.setdefault(key, _StreamState())
+        if state.time_basis is not None and state.time_basis is not event.provenance.time_basis:
+            raise ContractError("availability stream cannot mix time bases")
         order = causal_order_key(event)
         if state.last_key is not None and order <= state.last_key:
             raise ContractError("event order is not strictly causal within stream")
+        state.time_basis = event.provenance.time_basis
         state.last_key = order
-        state.last_event_time_ns = event.exchange_event_time_ns
+        state.last_event_time_ns = event.knowledge_time_ns
+        state.declared_age_ms = event.channel_age_ms
 
         if event.gap_before or event.reset_required:
             state.available = False
@@ -151,6 +158,8 @@ class AvailabilityTracker:
         if stale_after_ms < 0 or not math.isfinite(stale_after_ms):
             raise ContractError("stale_after_ms must be finite and non-negative")
         age_ms = (as_of_ns - state.last_event_time_ns) / 1_000_000
+        if state.declared_age_ms is not None:
+            age_ms += state.declared_age_ms
         if state.reset_required:
             return Availability(
                 False,
@@ -172,12 +181,16 @@ class OpenInterestWindow:
     def __init__(self, *, max_points: int = 4096) -> None:
         if max_points < 2:
             raise ValueError("max_points must be at least two")
-        self._history: deque[tuple[int, float]] = deque(maxlen=max_points)
+        self._history: deque[tuple[int, float, float]] = deque(maxlen=max_points)
         self._reset_required = False
+        self._time_basis: TimeBasis | None = None
 
     def observe(self, event: CausalEvent, value: float | None) -> None:
         if event.channel is not Channel.OPEN_INTEREST:
             raise ContractError("OpenInterestWindow accepts open_interest events only")
+        if self._time_basis is not None and self._time_basis is not event.provenance.time_basis:
+            raise ContractError("open-interest stream cannot mix time bases")
+        self._time_basis = event.provenance.time_basis
         if event.gap_before or event.reset_required:
             self._history.clear()
             self._reset_required = True
@@ -186,12 +199,13 @@ class OpenInterestWindow:
             return
         if not math.isfinite(value) or value < 0:
             raise ContractError("open interest must be finite and non-negative")
-        if self._history and event.exchange_event_time_ns <= self._history[-1][0]:
+        if self._history and event.knowledge_time_ns <= self._history[-1][0]:
             raise ContractError("open-interest timestamps must increase")
         if self._reset_required and event.quality.snapshot_complete is not True:
             raise ContractError("open-interest gap requires a valid point snapshot")
         self._reset_required = False
-        self._history.append((event.exchange_event_time_ns, value))
+        assert event.channel_age_ms is not None
+        self._history.append((event.knowledge_time_ns, value, event.channel_age_ms))
 
     def snapshot(self, *, as_of_ns: int, stale_after_ms: float) -> Observation[float]:
         if self._reset_required:
@@ -202,8 +216,8 @@ class OpenInterestWindow:
         latest = self._latest(as_of_ns)
         if latest is None:
             return Observation(None, Availability(False, False, None, reason="never_seen"))
-        timestamp, value = latest
-        age_ms = (as_of_ns - timestamp) / 1_000_000
+        timestamp, value, declared_age_ms = latest
+        age_ms = declared_age_ms + (as_of_ns - timestamp) / 1_000_000
         if age_ms > stale_after_ms:
             return Observation(None, Availability(False, False, None, reason="stale"))
         return Observation(value, Availability(True, True, age_ms, reason="point_snapshot"))
@@ -221,7 +235,7 @@ class OpenInterestWindow:
         if not snapshot.status.ready:
             return Observation(None, snapshot.status)
         target_ns = as_of_ns - horizon_ms * 1_000_000
-        baseline: tuple[int, float] | None = None
+        baseline: tuple[int, float, float] | None = None
         for point in self._history:
             if point[0] <= target_ns:
                 baseline = point
@@ -244,10 +258,10 @@ class OpenInterestWindow:
             Availability(True, True, snapshot.status.age_ms, reason="window_ready"),
         )
 
-    def _latest(self, as_of_ns: int) -> tuple[int, float] | None:
+    def _latest(self, as_of_ns: int) -> tuple[int, float, float] | None:
         if self._history and as_of_ns < self._history[0][0]:
             raise ContractError("as_of_ns precedes OI history")
-        result: tuple[int, float] | None = None
+        result: tuple[int, float, float] | None = None
         for point in self._history:
             if point[0] <= as_of_ns:
                 result = point

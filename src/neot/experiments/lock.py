@@ -197,6 +197,9 @@ class LockedProtocol:
 
     def verify(self) -> None:
         try:
+            material = canonical_json_bytes(self.protocol.to_dict())
+            if sha256_bytes(material) != self.sha256:
+                raise ProtocolError("in-memory protocol/config serialization was mutated")
             expected = read_sha256_sidecar(self.sha256_path)
             actual = sha256_file(self.lock_path)
             if expected != self.sha256 or actual != self.sha256:

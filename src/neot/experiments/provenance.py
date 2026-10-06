@@ -18,6 +18,8 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import TypeAlias
 
+from neot.data.path_safety import portable_relative_key
+
 JsonScalar: TypeAlias = bool | int | float | str | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 
@@ -115,8 +117,11 @@ class FileRecord:
     size_bytes: int
 
     def __post_init__(self) -> None:
-        pure = PurePosixPath(self.path)
-        if not self.path or pure.is_absolute() or ".." in pure.parts or "\\" in self.path:
+        try:
+            canonical = portable_relative_key(self.path)
+        except ValueError as error:
+            raise ProvenanceError(str(error)) from error
+        if canonical != self.path:
             raise ProvenanceError(f"file record path must be relative POSIX: {self.path!r}")
         if not _SHA256.fullmatch(self.sha256):
             raise ProvenanceError("file record sha256 must be lowercase hexadecimal")

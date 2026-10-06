@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TypeAlias
 
-SCHEMA_VERSION = "neot_causal_market/v1"
+SCHEMA_VERSION = "neot_causal_market/v2"
 
 JsonScalar: TypeAlias = bool | int | float | str | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
@@ -31,6 +31,11 @@ class MarketType(StrEnum):
     DATED_FUTURE = "dated_future"
     INVERSE_PERPETUAL = "inverse_perpetual"
     UNKNOWN = "unknown"
+
+
+class TimeBasis(StrEnum):
+    HISTORICAL_EVENT_TIME = "historical_event_time"
+    OBSERVED_TIME = "observed_time"
 
 
 class Channel(StrEnum):
@@ -171,8 +176,11 @@ class Provenance:
     raw_row_index: int
     contract_multiplier: float | None = None
     tick_size: float | None = None
+    time_basis: TimeBasis = TimeBasis.HISTORICAL_EVENT_TIME
 
     def __post_init__(self) -> None:
+        if not isinstance(self.time_basis, TimeBasis):
+            raise ContractError("provenance.time_basis must be an explicit TimeBasis")
         if not self.source_id or not self.revision or not self.remote_path:
             raise ContractError("provenance identity fields must be non-empty")
         if not _SHA256.fullmatch(self.sha256):
@@ -195,6 +203,7 @@ class Provenance:
             "raw_row_index": self.raw_row_index,
             "contract_multiplier": self.contract_multiplier,
             "tick_size": self.tick_size,
+            "time_basis": self.time_basis.value,
         }
 
     @classmethod
@@ -208,6 +217,7 @@ class Provenance:
             raw_row_index=_required_int(row.get("raw_row_index"), "raw_row_index"),
             contract_multiplier=_optional_float(row.get("contract_multiplier")),
             tick_size=_optional_float(row.get("tick_size")),
+            time_basis=TimeBasis(_required_string(row.get("time_basis"), "time_basis")),
         )
 
 
@@ -254,6 +264,8 @@ class CausalEvent:
         ):
             if optional_value is not None and optional_value < 0:
                 raise ContractError(f"{name} cannot be negative")
+        if self.provenance.time_basis is TimeBasis.OBSERVED_TIME and self.receive_time_ns is None:
+            raise ContractError("observed_time event requires receive_time_ns")
         if self.channel_age_ms is not None and (
             not math.isfinite(self.channel_age_ms) or self.channel_age_ms < 0
         ):
@@ -279,6 +291,14 @@ class CausalEvent:
             _validate_json(self.payload)
         if self.channel is Channel.CANDLE and self.payload is not None:
             self._validate_candle()
+
+    @property
+    def knowledge_time_ns(self) -> int:
+        """Publication reference time; source timestamps remain unchanged."""
+        if self.provenance.time_basis is TimeBasis.HISTORICAL_EVENT_TIME:
+            return self.exchange_event_time_ns
+        assert self.receive_time_ns is not None
+        return max(self.exchange_event_time_ns, self.receive_time_ns)
 
     def _validate_candle(self) -> None:
         assert self.payload is not None
@@ -411,4 +431,5 @@ __all__ = [
     "QualityFlags",
     "ReplayQuality",
     "SourceSequence",
+    "TimeBasis",
 ]

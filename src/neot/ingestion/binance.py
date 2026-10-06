@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Protocol, TypeAlias, cast
 
 from neot.data.cache_identity import canonical_digest
-from neot.data.canonical_events import build_event
+from neot.data.canonical_events import build_event, stream_key
 from neot.data.contracts import (
     CausalEvent,
     Channel,
@@ -21,6 +21,7 @@ from neot.data.contracts import (
     Provenance,
     QualityFlags,
     ReplayQuality,
+    TimeBasis,
 )
 from neot.ingestion.reconnect import AsyncSleep, BackoffPolicy, run_with_reconnect
 from neot.ingestion.rest import EventSink, stale_event_from
@@ -141,9 +142,9 @@ class BinanceEventAdapter:
     """Stateful wire-to-Stage-6.3 adapter for documented public events."""
 
     _source_order: int = field(default=0, init=False)
-    _depth_sequence: dict[str, int] = field(default_factory=dict, init=False)
-    _depth_unavailable: set[str] = field(default_factory=set, init=False)
-    _last_event: dict[tuple[str, Channel], tuple[int, int | None, str]] = field(
+    _depth_sequence: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
+    _depth_unavailable: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _last_event: dict[tuple[str, Channel, str], tuple[int, int | None, str]] = field(
         default_factory=dict, init=False
     )
 
@@ -166,7 +167,7 @@ class BinanceEventAdapter:
         track_identity: bool = True,
     ) -> CausalEvent:
         identity = (event_time_ns, source_sequence, canonical_digest(payload))
-        key = (symbol, channel)
+        key = (symbol, channel, stream_name or channel.value)
         if track_identity:
             previous = self._last_event.get(key)
             if previous is not None:
@@ -194,6 +195,7 @@ class BinanceEventAdapter:
                 remote_path=stream_name or channel.value,
                 sha256=canonical_digest(payload),
                 raw_row_index=order,
+                time_basis=TimeBasis.OBSERVED_TIME,
             ),
             payload=payload,
             age_ms=max(0.0, (received_ns - event_time_ns) / 1_000_000.0),
@@ -229,10 +231,13 @@ class BinanceEventAdapter:
         symbol = _symbol(payload.get("s"))
         event_time = _event_time_ns(payload, fallback_ns=received_ns)
         values: tuple[tuple[Channel, JsonObject], ...] = (
-            (Channel.MARK_PRICE, {"price": _finite(payload.get("p"), "mark price", positive=True)}),
+            (
+                Channel.MARK_PRICE,
+                {"mark_price": _finite(payload.get("p"), "mark price", positive=True)},
+            ),
             (
                 Channel.INDEX_PRICE,
-                {"price": _finite(payload.get("i"), "index price", positive=True)},
+                {"index_price": _finite(payload.get("i"), "index price", positive=True)},
             ),
             (
                 Channel.FUNDING,
@@ -313,12 +318,15 @@ class BinanceEventAdapter:
     ) -> tuple[CausalEvent, ...]:
         symbol = _symbol(payload.get("s"))
         event_time = _event_time_ns(payload, fallback_ns=received_ns)
+        # One explicit wire stream owns both snapshot and delta channels.
+        stream_name = stream_name or f"{symbol.lower()}@depth"
+        depth_key = (symbol, stream_name)
         if "lastUpdateId" in payload and "u" not in payload:
             bids = _levels(payload.get("b", payload.get("bids")), "bid")
             asks = _levels(payload.get("a", payload.get("asks")), "ask")
             sequence = _integer(payload["lastUpdateId"], "lastUpdateId")
-            self._depth_sequence[symbol] = sequence
-            self._depth_unavailable.discard(symbol)
+            self._depth_sequence[depth_key] = sequence
+            self._depth_unavailable.discard(depth_key)
             return (
                 self._build(
                     channel=Channel.BOOK_SNAPSHOT,
@@ -348,7 +356,7 @@ class BinanceEventAdapter:
         updates: list[JsonValue] = []
         updates.extend([["bid", level[0], level[1]] for level in bids])
         updates.extend([["ask", level[0], level[1]] for level in asks])
-        known = self._depth_sequence.get(symbol)
+        known = self._depth_sequence.get(depth_key)
         missing_snapshot = known is None
         sequence_gap = known is not None and (previous != known or not first <= known + 1 <= final)
         if missing_snapshot or sequence_gap:
@@ -357,9 +365,9 @@ class BinanceEventAdapter:
                 if missing_snapshot
                 else "binance_depth_sequence_gap"
             )
-            first_unavailable = symbol not in self._depth_unavailable
-            self._depth_sequence.pop(symbol, None)
-            self._depth_unavailable.add(symbol)
+            first_unavailable = depth_key not in self._depth_unavailable
+            self._depth_sequence.pop(depth_key, None)
+            self._depth_unavailable.add(depth_key)
             if not first_unavailable:
                 return ()
             template = self._build(
@@ -382,7 +390,7 @@ class BinanceEventAdapter:
                     requires_snapshot=True,
                 ),
             )
-        if symbol in self._depth_unavailable:
+        if depth_key in self._depth_unavailable:
             return ()
         event = self._build(
             channel=Channel.BOOK_DELTA,
@@ -394,7 +402,7 @@ class BinanceEventAdapter:
             source_sequence=final,
             previous_source_sequence=previous,
         )
-        self._depth_sequence[symbol] = final
+        self._depth_sequence[depth_key] = final
         return (event,)
 
     def _liquidation(
@@ -470,20 +478,18 @@ class BinanceEventAdapter:
 @dataclass(slots=True)
 class ChannelStaleness:
     thresholds_ns: Mapping[Channel, int]
-    _seen: dict[tuple[str, Channel], tuple[int, CausalEvent]] = field(
-        default_factory=dict, init=False
-    )
-    _emitted: set[tuple[str, Channel]] = field(default_factory=set, init=False)
+    _seen: dict[tuple[str, ...], tuple[int, CausalEvent]] = field(default_factory=dict, init=False)
+    _emitted: set[tuple[str, ...]] = field(default_factory=set, init=False)
 
     def observe(self, event: CausalEvent, *, monotonic_ns: int) -> None:
-        key = (event.canonical_symbol, event.channel)
+        key = stream_key(event)
         if event.channel in self.thresholds_ns and event.channel_available:
             self._seen[key] = (monotonic_ns, event)
             self._emitted.discard(key)
 
     def due(self, *, monotonic_ns: int) -> tuple[CausalEvent, ...]:
         result: list[CausalEvent] = []
-        for key in sorted(self._seen, key=lambda item: (item[0], item[1].value)):
+        for key in sorted(self._seen):
             last_seen, event = self._seen[key]
             if (
                 key not in self._emitted

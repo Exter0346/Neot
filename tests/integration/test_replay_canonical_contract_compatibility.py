@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from neot.data.canonical_events import build_event
-from neot.data.contracts import Channel, ContractError, MarketType, Provenance
+from neot.data.contracts import Channel, ContractError, MarketType, Provenance, TimeBasis
 from neot.simulation.replay import (
     ExecutableQuote,
     ExecutionPolicy,
@@ -38,6 +38,7 @@ def event(
         remote_path=f"stream/{channel.value}",
         sha256="c" * 64,
         raw_row_index=order,
+        time_basis=TimeBasis.HISTORICAL_EVENT_TIME,
     )
     return build_event(
         exchange="BINANCE",

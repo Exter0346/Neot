@@ -154,15 +154,20 @@ def test_depth_requires_snapshot_and_stays_unavailable_after_gap() -> None:
     assert any("missing_snapshot" in note for note in missing[0].quality.notes)
     assert adapter.parse(json.dumps(delta), received_ns=1_100_000_001) == ()
 
+    # Explicit bootstrap: both channels belong to the same named wire stream.
     snapshot = adapter.parse(fixture("depth"), received_ns=1_100_000_002)
+    delta = {"stream": snapshot[0].provenance.remote_path, "data": delta}
     assert snapshot[0].channel is Channel.BOOK_SNAPSHOT
     valid = adapter.parse(json.dumps(delta), received_ns=1_100_000_003)
     assert len(valid) == 1 and valid[0].channel is Channel.BOOK_DELTA
 
-    gap = dict(delta, E=1002, U=103, u=103, pu=102)
+    gap = {"stream": delta["stream"], "data": dict(delta["data"], E=1002, U=103, u=103, pu=102)}
     failed = adapter.parse(json.dumps(gap), received_ns=1_100_000_004)
     assert len(failed) == 1 and failed[0].reset_required
-    next_delta = dict(delta, E=1003, U=104, u=104, pu=103)
+    next_delta = {
+        "stream": delta["stream"],
+        "data": dict(delta["data"], E=1003, U=104, u=104, pu=103),
+    }
     assert adapter.parse(json.dumps(next_delta), received_ns=1_100_000_005) == ()
 
 

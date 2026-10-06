@@ -7,8 +7,9 @@ import re
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from neot.data.path_safety import portable_relative_key
 from neot.storage.durable_writer import atomic_write_json
 
 CATALOG_SCHEMA = "neot_acquisition_catalog/v1"
@@ -33,13 +34,10 @@ def utc_now() -> dt.datetime:
 
 
 def safe_relative_path(value: str) -> Path:
-    normalized = value.replace("\\", "/")
-    pure = PurePosixPath(normalized)
-    if pure.is_absolute() or not pure.parts or ".." in pure.parts:
-        raise ValueError(f"unsafe relative path: {value!r}")
-    if any(part in {"", "."} for part in pure.parts):
-        raise ValueError(f"non-canonical relative path: {value!r}")
-    return Path(*pure.parts)
+    try:
+        return Path(portable_relative_key(value))
+    except ValueError as exc:
+        raise ValueError(f"unsafe relative path: {exc}") from exc
 
 
 def dates_in_text(value: str) -> tuple[dt.date, ...]:

@@ -34,7 +34,7 @@ def test_channel_availability_is_independent_between_liquidations_and_ticker() -
     market = tracker.observe(ticker)
     liquidations_before = tracker.status(
         liquidation,
-        as_of_ns=liquidation.exchange_event_time_ns,
+        as_of_ns=liquidation.knowledge_time_ns,
         stale_after_ms=10_000,
     )
     assert market.available
@@ -42,7 +42,7 @@ def test_channel_availability_is_independent_between_liquidations_and_ticker() -
     tracker.observe(liquidation)
     assert tracker.status(
         liquidation,
-        as_of_ns=liquidation.exchange_event_time_ns,
+        as_of_ns=liquidation.knowledge_time_ns,
         stale_after_ms=10_000,
     ).available
 

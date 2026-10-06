@@ -88,6 +88,8 @@ open_official(
 - A protected allocation has no opening operation in this API.
 - The protocol deliberately has no creation timestamp: rebuilding identical inputs produces
   byte-identical protocol material.
+- Verification compares the live in-memory protocol/config canonical bytes with the sealed
+  identity, so scalar, nested mapping, nested list, and serialization-view mutations fail closed.
 - An official opening timestamp is expected to differ because it is an audit event, not protocol
   identity.
 
