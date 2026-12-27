@@ -1,5 +1,8 @@
 # Private portfolio version — pre-publication validation snapshot
 
+> Historical record, kept as written. The repository was private when this snapshot was taken and
+> has since been made public; "private" below describes that first publication.
+
 Snapshot date: 2026-10-04
 Snapshot scope: repository state before Git initialization and first private publication
 Version: canonical clean-room V0.1 sanitized portfolio edition

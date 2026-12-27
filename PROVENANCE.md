@@ -1,6 +1,6 @@
 # Provenance
 
-This private portfolio edition is a sanitized extraction of a larger proprietary research
+This portfolio edition is a sanitized extraction of a larger proprietary research
 codebase. Each included component was reviewed against substantially equivalent historical
 implementations before a single canonical API was retained or reconstructed.
 
