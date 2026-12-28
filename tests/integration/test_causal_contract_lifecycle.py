@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from neot.data.canonical_events import build_event, gap_event, sort_causal
+from neot.data.causal_l2 import reconstruct_l2
 from neot.data.contracts import (
     Channel,
     MarketType,
@@ -23,9 +24,10 @@ def test_book_gap_snapshot_lifecycle_is_deterministic() -> None:
         exchange_event_time_ns=1,
         source_order=1,
         source_sequence=1,
-        channel=Channel.BOOK_DELTA,
+        channel=Channel.BOOK_SNAPSHOT,
         provenance=provenance(1),
-        payload={"side": "bid", "price": 100.0, "quantity": 2.0},
+        payload={"bids": [[100.0, 2.0]], "asks": [[101.0, 1.0]]},
+        quality=QualityFlags(snapshot_complete=True, replay_quality=ReplayQuality.PASS),
     )
     gap_template = build_event(
         exchange="test",
@@ -60,3 +62,4 @@ def test_book_gap_snapshot_lifecycle_is_deterministic() -> None:
     assert statuses[0].ready
     assert statuses[1].reset_required and not statuses[1].available
     assert statuses[2].ready and not statuses[2].reset_required
+    assert [book.ready for book in reconstruct_l2([snapshot, gap, first])] == [True, False, True]

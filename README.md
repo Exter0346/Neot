@@ -4,12 +4,13 @@ NEOT is a Python toolkit for reproducible, causal market-data research on crypto
 rebuilds trade flow and order books from exchange events, exposes only what was knowable at each
 decision time, and scores outcomes with the same execution costs as its replay simulator.
 
-Version 0.1.1, alpha. Python 3.11 or newer, no required runtime dependencies.
+Version 0.2.0, alpha ([changelog](CHANGELOG.md)). Python 3.11 or newer, no required runtime
+dependencies.
 
 It is **not** a trading bot and makes **no claim of profitability**. This is the public portfolio
 edition of a larger private research codebase: datasets, model weights, experiment results,
 account data, and credentials are excluded, and the tests and offline examples run on small
-synthetic fixtures.
+synthetic fixtures and a few recorded public market-data frames.
 
 ## Why it exists
 
@@ -146,12 +147,12 @@ network access nor credentials.
 | Semantic coverage | Tested | Metadata inference is conservative and partly heuristic. |
 | Durable storage | Tested | Process-local writer; distributed locking is out of scope. |
 | [Causal event and readiness contract](docs/data_contract.md) | Tested | Exchange adapters remain responsible for source semantics. |
-| Execution replay | Tested | Deterministic market-order simulator, not an exchange matching engine. |
-| [Executable labels](docs/executable_labels.md) | Tested | Fixed-event targets, not portfolio optimization. |
-| [Historical acquisition](docs/historical_acquisition.md) | Tested | Integrity checks do not grant data-usage rights. |
+| [Execution replay](docs/execution_replay.md) | Tested | Deterministic market-order simulator, not an exchange matching engine. |
+| [Executable labels](docs/executable_labels.md) | Tested | Fixed-notional targets without margin or liquidation, not portfolio optimization. |
+| [Historical acquisition](docs/historical_acquisition.md) | Tested | Only content that matches a declared hash is stored as quality data; no check grants data-usage rights. |
 | [FLOW/L2 reconstruction](docs/causal_reconstruction.md) | Tested | Requires valid snapshots and an exchange sequence policy. |
 | [Causal panel](docs/causal_panel.md) | Tested | FLOW and top-of-book features only. |
-| [Binance public ingestion](docs/live_ingestion.md) | Tested with fakes | No authenticated endpoints or order placement; see the limitations below. |
+| [Binance public ingestion](docs/live_ingestion.md) | Tested with fakes and recorded frames | No authenticated endpoints or order placement; see the limitations below. |
 | [Experiment locks](docs/immutable_experiments.md) | Tested | Audit boundary, not an operating-system sandbox. |
 
 ## Causal validation and the leakage lesson
@@ -186,8 +187,8 @@ python -m build
 CI runs these commands on Python 3.11 and 3.12 with only the `dev` extra installed. The suite
 covers unit, integration, golden, independent-oracle, corruption, crash/restart,
 prefix-invariance, replay/label-consistency, and experiment-lock cases. The
-[V0.1.1 engineering validation](PORTFOLIO_V0_1_1_VALIDATION.md) records the scope and results of
-the current release.
+[V0.1.1 engineering validation](PORTFOLIO_V0_1_1_VALIDATION.md) is the dated record of the
+previous release; [CHANGELOG.md](CHANGELOG.md) lists what 0.2.0 changed.
 
 ## Limitations
 
@@ -195,16 +196,24 @@ the current release.
 - Synthetic fixtures prove deterministic contracts, not predictive value or market realism.
 - Replay holds one position at a time and fills at the best quote plus a fixed slippage, whatever
   the order size. It omits funding payments, queue position, partial matching, network jitter,
-  and venue-specific liquidation engines.
+  and venue-specific liquidation engines. It rejects inverse contracts and short or leveraged
+  spot, and it stops with an error when data for the open position has a gap or ends before the
+  run does. A quiet book looks the same, so sparse instruments need a longer age limit.
 - Historical-event-time mode is offline reconstruction, not a claim about what a live system
   would have known.
 - Archive files must be parsed into canonical events by the caller; no exchange archive parser is
   included.
-- Binance depth ingestion requires the caller to supply a coherent snapshot/delta bootstrap; the
-  package does not implement a complete production bootstrap service.
-- Binance now splits its futures streams by URL. The default URL here delivers only book-ticker and
-  depth streams; trades, mark price, and funding need a second client with
-  `url="wss://fstream.binance.com/market/ws"`.
+- Binance partial-depth streams (`depth5`, `depth10`, `depth20`) give a usable book without a
+  bootstrap, but only for those top levels. Diff-depth streams need a REST snapshot supplied by the
+  caller, and a new one after every sequence gap; the package does not include a bootstrap service.
+- A flow window that closed before a gap became known keeps its values, because the decision could
+  not have known better. The reconstruction lists every gap for an offline audit.
+- Mixed time units are rejected, but an event whose times are all in milliseconds looks like a
+  valid event of 1970.
+- The journal, the raw archive, and the acquisition catalog have no lock between processes.
+- An experiment lock has no external anchor: whoever can write to its files can delete it and seal
+  another. See
+  [what the lock does not prove](docs/immutable_experiments.md#what-the-lock-does-not-prove).
 - Users of the public adapters should review current exchange terms, regional restrictions, and
   rate limits first.
 - Private data is excluded, so this repository cannot reproduce private research results.
@@ -221,8 +230,8 @@ datasets, weights, logs, ledgers, and experiment outputs are left out. See
 [binance-recorder](https://github.com/Exter0346/binance-recorder) records Binance futures and
 spot order-book changes and snapshots, futures mark price, and open interest to Parquet, and
 Binance, Bybit, and OKX liquidations to CSV. It checks that every depth message links to the
-previous one and requests a new snapshot after a break, the kind of depth handling that NEOT
-leaves to the caller. The two projects are separate and are not integrated.
+previous one and requests a new snapshot after a break. NEOT checks the same links but leaves
+requesting the snapshot to the caller. The two projects are separate and are not integrated.
 
 ## License
 

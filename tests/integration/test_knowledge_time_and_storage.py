@@ -147,7 +147,7 @@ def test_real_adapter_common_book_stream_bootstrap_and_delayed_delta():
     adapter = BinanceEventAdapter()
     initial = adapter.parse(wire("depth", milliseconds=0), received_ns=0)[0]
     raw = {
-        "stream": "btcusdt@depth20@500ms",
+        "stream": initial.provenance.remote_path,
         "data": {
             "e": "depthUpdate",
             "E": 1000,
@@ -210,21 +210,22 @@ def test_age_survives_adapter_tracker_book_panel_replay_and_labels():
     future_wire = json.loads(wire("book_ticker", milliseconds=2000))
     future_wire["data"]["u"] = 11
     future = adapter.parse(json.dumps(future_wire), received_ns=2 * SECOND + 100_000_000)[0]
+    # The entry quote is 1.0 s old by elapsed time and 1.1 s old with its declared age.
     labels = build_executable_labels(
         [quote, future],
         observation=ObservationPrefix(decision),
         instrument=Instrument("binance", quote.market_type, "BTCUSDT"),
         spec=ExecutableLabelSpec(horizon_ns=SECOND),
-        execution=execution,
+        execution=replace(execution, max_quote_age_ns=1_100_000_000),
     )
     assert labels.entry_quote.timestamp_ns == at
     with pytest.raises(LabelContractError, match="stale"):
         build_executable_labels(
             [quote, future],
-            observation=ObservationPrefix(decision + 1),
+            observation=ObservationPrefix(decision),
             instrument=Instrument("binance", quote.market_type, "BTCUSDT"),
             spec=ExecutableLabelSpec(horizon_ns=SECOND),
-            execution=execution,
+            execution=replace(execution, max_quote_age_ns=1_099_999_999),
         )
 
 

@@ -70,7 +70,7 @@ class RestTransport(Protocol):
 class UrllibRestTransport:
     """No-auth GET transport; network work is moved off the event loop."""
 
-    user_agent: str = "neot-public-ingestion/0.1"
+    user_agent: str = "neot-public-ingestion/0.2"
 
     async def get_json(
         self,
@@ -90,6 +90,23 @@ class UrllibRestTransport:
         return await asyncio.to_thread(fetch)
 
 
+def is_public_endpoint(url: str, scheme: str) -> bool:
+    """Require a scheme, a host, and a valid port if any, without credentials or white space."""
+
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:  # malformed IPv6 host, or a port that is not a number up to 65535
+        return False
+    return (
+        parsed.scheme == scheme
+        and bool(parsed.hostname)
+        and port != 0
+        and "@" not in parsed.netloc
+        and not any(char.isspace() for char in url)
+    )
+
+
 @dataclass(slots=True)
 class BinanceRestClient:
     transport: RestTransport = field(default_factory=UrllibRestTransport)
@@ -106,10 +123,9 @@ class BinanceRestClient:
     sleep: AsyncSleep = asyncio.sleep
 
     def __post_init__(self) -> None:
-        parsed = urllib.parse.urlsplit(self.base_url)
-        if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        if not is_public_endpoint(self.base_url, "https"):
             raise BinanceRestError("REST base_url must be an unauthenticated HTTPS origin")
-        if parsed.query or parsed.fragment:
+        if "?" in self.base_url or "#" in self.base_url:
             raise BinanceRestError("REST base_url cannot contain query or fragment")
         self.base_url = self.base_url.rstrip("/")
         if self.timeout_seconds <= 0 or self.attempts <= 0:
@@ -156,10 +172,10 @@ class BinanceRestClient:
 def _symbol(value: object) -> str:
     if not isinstance(value, str):
         raise BinanceRestError("symbol must be text")
-    symbol = value.upper()
-    if not symbol or not symbol.isalnum():
-        raise BinanceRestError("symbol must be uppercase alphanumeric after normalization")
-    return symbol
+    # Checked before the case mapping, which turns some other letters into ASCII ones.
+    if not value.isascii() or not value.isalnum():
+        raise BinanceRestError("symbol must be ASCII alphanumeric")
+    return value.upper()
 
 
 def _finite_non_negative(value: object, name: str) -> float:
@@ -167,7 +183,7 @@ def _finite_non_negative(value: object, name: str) -> float:
         raise BinanceRestError(f"{name} must be numeric")
     try:
         result = float(value)
-    except ValueError as error:
+    except (OverflowError, ValueError) as error:
         raise BinanceRestError(f"{name} must be numeric") from error
     if not math.isfinite(result) or result < 0:
         raise BinanceRestError(f"{name} must be finite and non-negative")
@@ -211,7 +227,12 @@ def stale_event_from(
 ) -> CausalEvent:
     """Create an explicit unavailable/reset marker for a stale live channel."""
 
-    if observed_at_ns < template.knowledge_time_ns:
+    # observed_at_ns is a local clock reading, so compare it with the local receive time. Knowledge
+    # time can be the exchange event time, which is ahead whenever the local clock is behind.
+    received_at_ns = template.receive_time_ns
+    if received_at_ns is None:
+        received_at_ns = template.knowledge_time_ns
+    if observed_at_ns < received_at_ns:
         raise ContractError("stale detection precedes template knowledge")
     marker = {
         "template_event_id": template.event_id,
@@ -262,6 +283,7 @@ class OpenInterestPoller:
     sleep: AsyncSleep = asyncio.sleep
     interval_seconds: float = 5.0
     stale_after_seconds: float = 30.0
+    rejected_marker_count: int = field(default=0, init=False)
     _source_order: int = field(default=0, init=False)
     _last_success_ns: dict[str, int] = field(default_factory=dict, init=False)
     _last_event: dict[str, CausalEvent] = field(default_factory=dict, init=False)
@@ -289,29 +311,31 @@ class OpenInterestPoller:
         event_time_ns = event_time_ms * 1_000_000
         order = self._next_order()
         payload: JsonObject = {"open_interest": open_interest}
-        event = build_event(
-            exchange="binance",
-            market_type=MarketType.PERPETUAL,
-            canonical_symbol=canonical_symbol,
-            exchange_symbol=response_symbol,
-            exchange_event_time_ns=event_time_ns,
-            source_time_ns=event_time_ns,
-            receive_time_ns=received_ns,
-            source_order=order,
-            channel=Channel.OPEN_INTEREST,
-            provenance=_live_provenance(
-                source_id="binance_usdm_rest",
-                remote_path="/fapi/v1/openInterest",
+        try:
+            event = build_event(
+                exchange="binance",
+                market_type=MarketType.PERPETUAL,
+                canonical_symbol=canonical_symbol,
+                exchange_symbol=response_symbol,
+                exchange_event_time_ns=event_time_ns,
+                source_time_ns=event_time_ns,
+                receive_time_ns=received_ns,
                 source_order=order,
-                material=response,
-            ),
-            payload=payload,
-            age_ms=max(0.0, (received_ns - event_time_ns) / 1_000_000.0),
-            quality=QualityFlags(
-                snapshot_complete=True,
-                replay_quality=ReplayQuality.PASS,
-            ),
-        )
+                channel=Channel.OPEN_INTEREST,
+                provenance=_live_provenance(
+                    source_id="binance_usdm_rest",
+                    remote_path="/fapi/v1/openInterest",
+                    source_order=order,
+                    material=response,
+                ),
+                payload=payload,
+                quality=QualityFlags(
+                    snapshot_complete=True,
+                    replay_quality=ReplayQuality.PASS,
+                ),
+            )
+        except ValueError as error:  # a ContractError, or a response without a canonical digest
+            raise BinanceRestError("openInterest response violates the event contract") from error
         await self.sink.emit(event)
         self._last_success_ns[canonical_symbol] = self.monotonic_ns()
         self._last_event[canonical_symbol] = event
@@ -327,13 +351,18 @@ class OpenInterestPoller:
                 continue
             if now_mono - self._last_success_ns[symbol] <= threshold_ns:
                 continue
-            event = stale_event_from(
-                self._last_event[symbol],
-                observed_at_ns=self.clock_ns(),
-                source_order=self._next_order(),
-                reason="open_interest_stale",
-                requires_snapshot=True,
-            )
+            try:
+                event = stale_event_from(
+                    self._last_event[symbol],
+                    observed_at_ns=self.clock_ns(),
+                    source_order=self._next_order(),
+                    reason="open_interest_stale",
+                    requires_snapshot=True,
+                )
+            except ContractError:
+                # The local clock was set back behind the last event; the next failure tries again.
+                self.rejected_marker_count += 1
+                continue
             await self.sink.emit(event)
             self._stale_emitted.add(symbol)
             emitted.append(event)

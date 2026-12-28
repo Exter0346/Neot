@@ -40,10 +40,10 @@ The canonical implementation now enforces:
 2. explicit availability, readiness, age, gap, reset, and missingness masks;
 3. explicit historical-event-time or observed knowledge-time ordering without receive-time
    look-ahead;
-4. closed-candle availability checks;
+4. closed-candle availability checks, with mixed time units rejected;
 5. prefix-invariance under future-suffix perturbation;
 6. content-bound caches that detect same-row-count corruption;
-7. executable quote labels with explicit ambiguous first-passage outcomes;
+7. executable quote labels that read one quote per timestamp and never guess an intrabar order;
 8. one shared fill/cost implementation for replay and labels;
 9. immutable manifests and allocation guards for official evaluations.
 

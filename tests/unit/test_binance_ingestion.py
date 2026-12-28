@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from neot.data.contracts import SCHEMA_VERSION, CausalEvent, Channel
+from neot.data.contracts import SCHEMA_VERSION, CausalEvent, Channel, ContractError
 from neot.ingestion.binance import (
     BinanceEventAdapter,
     BinancePayloadError,
     BinanceWebSocketClient,
+    ChannelStaleness,
 )
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "synthetic" / "binance"
@@ -84,7 +85,7 @@ class BlockingWebSocket:
         self.release.set()
 
 
-def test_all_required_fake_frames_map_to_stage63_contract() -> None:
+def test_all_required_fake_frames_map_to_canonical_contract() -> None:
     adapter = BinanceEventAdapter()
     expected = {
         "ticker": (Channel.MARKET_STATE,),
@@ -92,6 +93,7 @@ def test_all_required_fake_frames_map_to_stage63_contract() -> None:
         "book_ticker": (Channel.BOOK_TICKER,),
         "agg_trade": (Channel.TRADE,),
         "depth": (Channel.BOOK_SNAPSHOT,),
+        "depth_partial": (Channel.BOOK_SNAPSHOT,),
         "force_order": (Channel.LIQUIDATION,),
     }
     for name, channels in expected.items():
@@ -183,8 +185,9 @@ async def test_client_uses_fake_websocket_and_drops_malformed_frames() -> None:
         clock_ns=lambda: 1_100_000_000,
     )
     with pytest.raises(ConnectionError, match="closed unexpectedly"):
-        await client._consume_once()
+        await client._consume_once("wss://fstream.binance.com/market/stream")
     assert socket.closed
+    assert connector.urls == ["wss://fstream.binance.com/market/stream"]
     assert json.loads(socket.sent[0]) == {
         "id": 1,
         "method": "SUBSCRIBE",
@@ -242,6 +245,12 @@ def test_client_rejects_credentials_and_duplicate_streams() -> None:
             sink=sink,
             url="wss://user:secret@example.test/ws",
         )
+    with pytest.raises(ValueError, match="cannot contain a path"):
+        BinanceWebSocketClient(
+            streams=("!ticker@arr",),
+            sink=sink,
+            url="wss://fstream.binance.com/ws",
+        )
     with pytest.raises(ValueError, match="unique"):
         BinanceWebSocketClient(
             streams=("btcusdt@aggtrade", "btcusdt@aggtrade"),
@@ -249,3 +258,113 @@ def test_client_rejects_credentials_and_duplicate_streams() -> None:
         )
     with pytest.raises(ValueError, match="named public"):
         BinanceWebSocketClient(streams=("private-listen-key",), sink=sink)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        *("wss://", "wss://:443", "wss://@example.test", "wss://example.test:port"),
+        *("wss://example.test:99999", "wss://example.test:0", "wss://[::1", "ws://example.test"),
+        *(" wss://example.test", "wss:// example.test", "wss://example.test\n"),
+        *("wss://example.test?", "wss://example.test#"),
+    ],
+)
+def test_client_rejects_urls_without_a_usable_host(url: str) -> None:
+    with pytest.raises(ValueError, match="WebSocket url"):
+        BinanceWebSocketClient(streams=("!ticker@arr",), sink=Sink(), url=url)
+
+
+def ticker_item(symbol: str, event_ms: int, price: str = "1") -> dict[str, object]:
+    return {"e": "24hrTicker", "E": event_ms, "s": symbol, "c": price, "P": "0", "q": "1"}
+
+
+def test_an_implausible_exchange_time_is_rejected_without_blocking_the_stream() -> None:
+    adapter = BinanceEventAdapter()
+    now_ms = 1_700_000_000_000
+    received_ns = now_ms * 1_000_000
+    far_ahead = ticker_item("BTCUSDT", now_ms + 61_000)
+    with pytest.raises(ContractError, match="clock skew"):
+        adapter.parse(json.dumps(far_ahead), received_ns=received_ns)
+    # Seconds in a millisecond field cannot pass as an event of 1970 either.
+    with pytest.raises(ContractError, match="coarser unit"):
+        adapter.parse(json.dumps(ticker_item("BTCUSDT", now_ms // 1000)), received_ns=received_ns)
+    frame = {"stream": "!ticker@arr", "data": [far_ahead, ticker_item("ETHUSDT", now_ms)]}
+    events = adapter.parse(json.dumps(frame), received_ns=received_ns)
+    assert [event.canonical_symbol for event in events] == ["ETHUSDT"]
+    assert adapter.rejected_items == 1
+    # The rejected time does not make the following valid events late.
+    for stream in ("", "!ticker@arr"):
+        frame = {"stream": stream, "data": [ticker_item("BTCUSDT", now_ms)]}
+        assert adapter.parse(json.dumps(frame), received_ns=received_ns)[0].channel_ready
+
+
+TRADE = {"e": "aggTrade", "E": 1000, "s": "BTCUSDT", "a": 1, "p": "100", "q": "1", "m": False}
+ORDER = {"s": "BTCUSDT", "S": "SELL", "o": "LIMIT", "p": "100", "q": "1", "X": "FILLED"}
+
+
+def malformed_frames() -> dict[str, str]:
+    """Frames that used to end the connection with an error other than a payload error."""
+
+    def order(**changes: object) -> str:
+        return json.dumps({"e": "forceOrder", "E": 1000, "o": {**ORDER, **changes}})
+
+    return {
+        "integer too large for a float": json.dumps({**TRADE, "q": 10**400}),
+        "time too large for a float": json.dumps({**TRADE, "E": 10**400}),
+        "integer with 5,000 digits": json.dumps(TRADE).replace('"100"', "1" * 5_000),
+        "text with 5,000 digits": json.dumps({**TRADE, "a": "1" * 5_000}),
+        "array instead of text": order(S=[]),
+        "object instead of text": order(S={}),
+        "unpaired surrogate in a value": order(o="\ud800"),
+        "unpaired surrogate in the stream": json.dumps({"stream": "\ud800", "data": TRADE}),
+        "deep nesting": "[" * 100_000,
+        "invalid encoding": "\udcff",
+    }
+
+
+@pytest.mark.parametrize("name", malformed_frames())
+def test_every_malformed_frame_is_a_payload_or_contract_error(name: str) -> None:
+    adapter = BinanceEventAdapter()
+    with pytest.raises((BinancePayloadError, ContractError)):
+        adapter.parse(malformed_frames()[name], received_ns=1_100_000_000)
+    assert adapter.parse(json.dumps(TRADE), received_ns=1_100_000_000)[0].channel_ready
+
+
+def test_a_malformed_item_does_not_take_down_its_array() -> None:
+    adapter = BinanceEventAdapter()
+    items = [
+        json.loads(malformed_frames()["array instead of text"]),
+        TRADE,
+        {**TRADE, "q": 10**400},
+    ]
+    events = adapter.parse(json.dumps(items), received_ns=1_100_000_000)
+    assert [event.channel for event in events] == [Channel.TRADE]
+    assert adapter.rejected_items == 2
+
+
+@pytest.mark.parametrize("bound", [-1, 60_000_000_001, 1.5])
+def test_adapter_rejects_a_skew_bound_it_could_not_apply(bound: int) -> None:
+    with pytest.raises(ValueError, match="max_clock_skew_ns"):
+        BinanceEventAdapter(max_clock_skew_ns=bound)
+
+
+def test_adapter_clock_skew_bound_is_configurable() -> None:
+    raw = json.dumps(ticker_item("BTCUSDT", 1_700_000_002_000))
+    received_ns = 1_700_000_000_000 * 1_000_000
+    assert BinanceEventAdapter().parse(raw, received_ns=received_ns)[0].channel_age_ms == 0
+    strict = BinanceEventAdapter(max_clock_skew_ns=1_000_000_000)
+    with pytest.raises(ContractError, match="clock skew"):
+        strict.parse(raw, received_ns=received_ns)
+
+
+def test_deltas_keep_the_book_of_their_snapshot_fresh() -> None:
+    adapter = BinanceEventAdapter()
+    snapshot = adapter.parse(fixture("depth"), received_ns=1_100_000_000)[0]
+    data = {"e": "depthUpdate", "E": 1001, "s": "BTCUSDT", "U": 101, "u": 101, "pu": 100}
+    frame = {"stream": snapshot.provenance.remote_path, "data": {**data, "b": [["99", "4"]]}}
+    delta = adapter.parse(json.dumps({**frame, "data": {**frame["data"], "a": []}}), received_ns=2)
+    staleness = ChannelStaleness({Channel.BOOK_SNAPSHOT: 10, Channel.BOOK_DELTA: 10})
+    staleness.observe(snapshot, monotonic_ns=0)
+    staleness.observe(delta[0], monotonic_ns=8)
+    assert staleness.due(monotonic_ns=15) == ()
+    assert staleness.due(monotonic_ns=19) == (delta[0],)

@@ -1,3 +1,5 @@
+# Illustrative configuration layout only: the package does not load this file itself.
+
 [paths]
 # Copy this file to configs/local.toml and replace these placeholders locally.
 data_root = "<local-data-root>"

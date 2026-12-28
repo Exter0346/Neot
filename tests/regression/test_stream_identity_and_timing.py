@@ -123,7 +123,7 @@ def test_adapter_independent_depth_path_cannot_reuse_snapshot():
 def test_stale_detection_cannot_precede_template_knowledge():
     from neot.ingestion.rest import stale_event_from
 
-    first = replace(quote(), receive_time_ns=3 * SECOND)
+    first = replace(quote(), receive_time_ns=3 * SECOND, channel_age_ms=2_000)
     with pytest.raises(ContractError, match="knowledge"):
         stale_event_from(first, observed_at_ns=2 * SECOND, source_order=99, reason="stale")
 

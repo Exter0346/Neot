@@ -8,9 +8,11 @@ are accompanied by explicit availability/readiness masks.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -21,17 +23,19 @@ from neot.data.cache_identity import (
     CacheIntegrityError,
     canonical_digest,
     fingerprint_file,
+    is_sha256,
 )
 from neot.data.causal_flow import aggregate_flow, reconstruct_flow
 from neot.data.causal_l2 import BookObservation, reconstruct_l2
 from neot.data.contracts import CausalEvent, Channel, ContractError, TimeBasis
 from neot.storage.durable_writer import atomic_write_json
 
-PANEL_SCHEMA_VERSION = "neot_causal_panel/v2"
+PANEL_SCHEMA_VERSION = "neot_causal_panel/v3"
 
 FEATURE_WHITELIST = (
     "flow_available",
     "flow_ready",
+    "flow_notional_available",
     "flow_trade_count",
     "flow_buy_count",
     "flow_sell_count",
@@ -59,6 +63,7 @@ _BOOLEAN_FEATURES = frozenset(
     {
         "flow_available",
         "flow_ready",
+        "flow_notional_available",
         "l2_available",
         "l2_ready",
         "l2_sequence_verified",
@@ -71,17 +76,13 @@ _FLOW_VALUES = tuple(
 _L2_VALUES = tuple(
     name for name in FEATURE_WHITELIST if name.startswith("l2_") and name not in _BOOLEAN_FEATURES
 )
-_SHA256_LENGTH = 64
+_SYMBOL = re.compile(r"[A-Z0-9]+")  # the symbol rule of CausalEvent
 
 FeatureValue: TypeAlias = bool | int | float | None
 
 
 class CausalPanelError(ContractError):
     """Raised when a panel or its bounded source contract is invalid."""
-
-
-def _is_sha256(value: str) -> bool:
-    return len(value) == _SHA256_LENGTH and all(char in "0123456789abcdef" for char in value)
 
 
 def _require_int(value: object, name: str) -> int:
@@ -94,6 +95,20 @@ def _require_string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise CausalPanelError(f"{name} must be a non-empty string")
     return value
+
+
+def _require_keys(value: Mapping[str, object], expected: set[str], name: str) -> None:
+    difference = set(value) ^ expected
+    if difference:
+        raise CausalPanelError(
+            f"{name} has missing or unknown fields: {', '.join(sorted(map(str, difference)))}"
+        )
+
+
+def _events_digest(events: Iterable[CausalEvent]) -> str:
+    """Hash the events themselves, not the order in which the caller listed them."""
+
+    return canonical_digest(sorted(canonical_digest(event.to_dict()) for event in events))
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,11 +135,10 @@ class PanelContract:
             raise CausalPanelError("expected_symbols cannot be empty")
         if self.expected_symbols != tuple(sorted(set(self.expected_symbols))):
             raise CausalPanelError("expected_symbols must be sorted and unique")
-        if any(
-            not symbol or not symbol.isalnum() or symbol != symbol.upper()
-            for symbol in self.expected_symbols
-        ):
+        if not all(_SYMBOL.fullmatch(symbol) for symbol in self.expected_symbols):
             raise CausalPanelError("expected_symbols must be uppercase alphanumeric symbols")
+        for name in ("start_ns", "end_ns", "interval_ns", "l2_stale_after_ns"):
+            _require_int(getattr(self, name), name)
         if self.start_ns < 0 or self.end_ns <= self.start_ns:
             raise CausalPanelError("panel time range must be positive and ordered")
         if self.interval_ns <= 0 or (self.end_ns - self.start_ns) % self.interval_ns:
@@ -182,7 +196,7 @@ class PanelStream:
             symbol=symbol,
             events=rows,
             event_count=len(rows),
-            sha256=canonical_digest([event.to_dict() for event in rows]),
+            sha256=_events_digest(rows),
         )
         stream.validate()
         return stream
@@ -190,13 +204,13 @@ class PanelStream:
     def validate(self) -> None:
         if self.family not in {"flow", "l2"}:
             raise CausalPanelError("panel stream family must be flow or l2")
-        if not self.symbol or not self.symbol.isalnum() or self.symbol != self.symbol.upper():
+        if not _SYMBOL.fullmatch(self.symbol):
             raise CausalPanelError("panel stream symbol must be uppercase alphanumeric")
         if self.event_count != len(self.events):
             raise CausalPanelError("panel stream event_count mismatch")
-        if not _is_sha256(self.sha256):
+        if not is_sha256(self.sha256):
             raise CausalPanelError("panel stream sha256 is malformed")
-        if self.sha256 != canonical_digest([event.to_dict() for event in self.events]):
+        if self.sha256 != _events_digest(self.events):
             raise CausalPanelError("panel stream content hash mismatch")
         allowed = (
             {Channel.TRADE}
@@ -218,13 +232,23 @@ class SymbolStreams:
     flow: PanelStream
     l2: PanelStream
 
-    def validate(self, symbol: str) -> None:
+    def validate(self, symbol: str, *, known_before_ns: int | None = None) -> None:
+        """Check both streams; the market is compared only for events known before the limit."""
+
         self.flow.validate()
         self.l2.validate()
         if self.flow.family != "flow" or self.l2.family != "l2":
             raise CausalPanelError("symbol streams have wrong modality roles")
         if self.flow.symbol != symbol or self.l2.symbol != symbol:
             raise CausalPanelError("symbol stream identity mismatch")
+        instruments = {
+            (event.exchange, event.market_type)
+            for stream in (self.flow, self.l2)
+            for event in stream.events
+            if known_before_ns is None or event.knowledge_time_ns < known_before_ns
+        }
+        if len(instruments) > 1:
+            raise CausalPanelError("symbol streams mix instruments from different markets")
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,7 +260,7 @@ class PanelSourceHashes:
     def __post_init__(self) -> None:
         if not self.symbol:
             raise CausalPanelError("source hash symbol cannot be empty")
-        if not _is_sha256(self.flow_sha256) or not _is_sha256(self.l2_sha256):
+        if not is_sha256(self.flow_sha256) or not is_sha256(self.l2_sha256):
             raise CausalPanelError("source hashes must be lowercase SHA256")
 
     def to_dict(self) -> dict[str, str]:
@@ -281,19 +305,27 @@ class PanelRow:
                 raise CausalPanelError(f"{name} must be an integer or null")
         flow_available = self.features["flow_available"]
         flow_ready = self.features["flow_ready"]
+        notional_available = self.features["flow_notional_available"]
         l2_available = self.features["l2_available"]
         l2_ready = self.features["l2_ready"]
         assert isinstance(flow_available, bool)
         assert isinstance(flow_ready, bool)
+        assert isinstance(notional_available, bool)
         assert isinstance(l2_available, bool)
         assert isinstance(l2_ready, bool)
         if flow_ready and not flow_available:
             raise CausalPanelError("FLOW cannot be ready while unavailable")
+        if notional_available and not flow_available:
+            raise CausalPanelError("FLOW notional cannot be available while FLOW is unavailable")
+        if notional_available != (self.features["flow_total_notional"] is not None):
+            raise CausalPanelError("FLOW notional must be null exactly when its mask is false")
         if l2_ready and not l2_available:
             raise CausalPanelError("L2 cannot be ready while unavailable")
         if not flow_available and any(self.features[name] is not None for name in _FLOW_VALUES):
             raise CausalPanelError("unavailable FLOW values must remain null")
-        if flow_available and any(self.features[name] is None for name in _FLOW_VALUES):
+        if flow_available and any(
+            self.features[name] is None for name in _FLOW_VALUES if name != "flow_total_notional"
+        ):
             raise CausalPanelError("available FLOW requires complete whitelisted values")
         if not l2_available and any(self.features[name] is not None for name in _L2_VALUES):
             raise CausalPanelError("unavailable L2 values must remain null")
@@ -313,6 +345,11 @@ class PanelRow:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> PanelRow:
+        _require_keys(
+            value,
+            {"schema_version", "dataset_role", "symbol", "decision_time_ns", "features"},
+            "panel row",
+        )
         raw_features = value.get("features")
         if not isinstance(raw_features, Mapping):
             raise CausalPanelError("panel row features must be an object")
@@ -362,6 +399,18 @@ class PanelBundle:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> PanelBundle:
+        _require_keys(
+            value,
+            {
+                "schema_version",
+                "dataset_role",
+                "contract_sha256",
+                "feature_whitelist",
+                "source_hashes",
+                "rows",
+            },
+            "panel bundle",
+        )
         whitelist = value.get("feature_whitelist")
         if whitelist != list(FEATURE_WHITELIST):
             raise CausalPanelError("serialized panel feature whitelist mismatch")
@@ -375,6 +424,8 @@ class PanelBundle:
             isinstance(item, Mapping) for item in raw_rows
         ):
             raise CausalPanelError("rows must be an array of objects")
+        for item in raw_sources:
+            _require_keys(item, {"symbol", "flow_sha256", "l2_sha256"}, "panel source hash")
         sources = tuple(
             PanelSourceHashes(
                 symbol=_require_string(item.get("symbol"), "source symbol"),
@@ -451,7 +502,11 @@ def build_causal_panel(
     contract: PanelContract,
     streams: Mapping[str, SymbolStreams],
 ) -> PanelBundle:
-    """Build the fixed population using only canonical FLOW/L2 reconstruction."""
+    """Build the fixed population using only canonical FLOW/L2 reconstruction.
+
+    Events that became known at or after ``contract.end_ns`` are dropped before their market and
+    time basis are checked and before reconstruction, so they cannot change a row or make it fail.
+    """
 
     if set(streams) != set(contract.expected_symbols):
         raise CausalPanelError("input streams do not match the complete expected symbol roster")
@@ -459,20 +514,23 @@ def build_causal_panel(
     source_hashes: list[PanelSourceHashes] = []
     for symbol in contract.expected_symbols:
         pair = streams[symbol]
-        pair.validate(symbol)
+        pair.validate(symbol, known_before_ns=contract.end_ns)
+        flow_events, l2_events = (
+            [event for event in stream.events if event.knowledge_time_ns < contract.end_ns]
+            for stream in (pair.flow, pair.l2)
+        )
         if any(
             event.provenance.time_basis is not contract.time_basis
-            for stream in (pair.flow, pair.l2)
-            for event in stream.events
+            for event in (*flow_events, *l2_events)
         ):
             raise CausalPanelError("panel streams must match the contract time basis")
         flow_windows = aggregate_flow(
-            reconstruct_flow(pair.flow.events),
+            reconstruct_flow(flow_events),
             start_ns=contract.start_ns,
             end_ns=contract.end_ns,
             interval_ns=contract.interval_ns,
         )
-        l2_observations = reconstruct_l2(pair.l2.events)
+        l2_observations = reconstruct_l2(l2_events)
         l2_index = 0
         latest_l2: BookObservation | None = None
         for decision_time_ns, flow in zip(contract.decision_times, flow_windows, strict=True):
@@ -487,7 +545,8 @@ def build_causal_panel(
                 features.update(
                     {
                         "flow_available": True,
-                        "flow_ready": True,
+                        "flow_ready": flow.ready,
+                        "flow_notional_available": flow.total_notional is not None,
                         "flow_trade_count": flow.trade_count,
                         "flow_buy_count": flow.buy_count,
                         "flow_sell_count": flow.sell_count,
@@ -583,16 +642,20 @@ def read_panel(
 ) -> PanelBundle:
     """Read only bytes matching the frozen file and source manifests."""
 
-    actual = fingerprint_file(
-        path,
+    try:
+        content = path.read_bytes()
+    except OSError as error:
+        raise CacheIntegrityError(f"cannot read causal panel: {path}") from error
+    actual = ArtifactFingerprint(
         logical_name=expected_artifact.logical_name,
-        row_count=expected_artifact.row_count,
+        sha256=hashlib.sha256(content).hexdigest(),
+        size_bytes=len(content),
     )
     if actual != expected_artifact:
         raise CacheIntegrityError("causal panel artifact fingerprint mismatch")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        value = json.loads(content.decode("utf-8"))
+    except ValueError as error:
         raise CausalPanelError("causal panel is not valid JSON") from error
     if not isinstance(value, Mapping):
         raise CausalPanelError("causal panel root must be an object")

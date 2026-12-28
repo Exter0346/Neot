@@ -4,6 +4,7 @@ from neot.ingestion.binance import (
     BINANCE_USDM_WS,
     BinanceEventAdapter,
     BinancePayloadError,
+    BinanceSubscriptionError,
     BinanceWebSocketClient,
 )
 from neot.ingestion.reconnect import BackoffPolicy, run_with_reconnect
@@ -23,6 +24,7 @@ __all__ = [
     "BinancePayloadError",
     "BinanceRestClient",
     "BinanceRestError",
+    "BinanceSubscriptionError",
     "BinanceWebSocketClient",
     "EventSink",
     "OpenInterestPoller",

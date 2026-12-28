@@ -8,11 +8,13 @@ never converted to a numeric zero or a mark-price fill.
 
 from __future__ import annotations
 
+import heapq
 import math
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, TypeAlias
 
 from neot.data.canonical_events import sort_causal, validate_consumed_streams
 from neot.data.contracts import CausalEvent, Channel, JsonValue, MarketType
@@ -20,9 +22,15 @@ from neot.data.contracts import CausalEvent, Channel, JsonValue, MarketType
 NANOSECONDS_PER_DAY = 86_400_000_000_000
 NANOSECONDS_PER_12H = NANOSECONDS_PER_DAY // 2
 
+_InstrumentKey: TypeAlias = tuple[str, MarketType, str]
+
 
 class ReplayContractError(RuntimeError):
     """Raised when replay cannot produce complete causal accounting."""
+
+
+class UnsupportedMarketError(ReplayContractError):
+    """Raised when linear quote-currency accounting would misprice a market."""
 
 
 class Side(StrEnum):
@@ -67,6 +75,11 @@ class Signal:
     def __post_init__(self) -> None:
         if not self.signal_id or not self.exchange or not self.canonical_symbol:
             raise ReplayContractError("signal identity fields must be non-empty")
+        _require_market_type(self.market_type)
+        if not isinstance(self.action, SignalAction):
+            raise ReplayContractError("action must use the SignalAction enum")
+        if self.side is not None:
+            _require_side(self.side)
         if self.timestamp_ns < 0:
             raise ReplayContractError("signal timestamp cannot be negative")
         if not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0:
@@ -87,6 +100,7 @@ class ExecutableQuote:
     ask: float
 
     def __post_init__(self) -> None:
+        _require_market_type(self.market_type)
         _require_finite_positive("bid", self.bid)
         _require_finite_positive("ask", self.ask)
         if self.ask <= self.bid:
@@ -97,7 +111,7 @@ class ExecutableQuote:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionPolicy:
-    """Market-order execution assumptions shared by replay and future labels."""
+    """Market-order execution assumptions shared by replay and executable labels."""
 
     entry_fee_rate: float = 0.0005
     exit_fee_rate: float = 0.0005
@@ -245,6 +259,12 @@ class EquityPoint:
 
 @dataclass(frozen=True, slots=True)
 class Trade:
+    """One closed position.
+
+    ``gross_pnl_usd - entry_fee_usd - exit_fee_usd + absorbed_loss_usd == net_pnl_usd``,
+    where ``absorbed_loss_usd`` is the loss beyond the isolated margin.
+    """
+
     signal_id: str
     exchange: str
     market_type: MarketType
@@ -262,6 +282,7 @@ class Trade:
     entry_fee_usd: float
     exit_fee_usd: float
     gross_pnl_usd: float
+    absorbed_loss_usd: float
     net_pnl_usd: float
     equity_before_usd: float
     equity_after_usd: float
@@ -284,16 +305,22 @@ class AccountingBlock:
 
 @dataclass(frozen=True, slots=True)
 class ReplayMetrics:
+    """Summary of one run; the averages over trades are ``None`` when there was no trade.
+
+    ``absorbed_loss_usd`` is the total loss beyond the isolated margins, which no account paid.
+    """
+
     starting_equity_usd: float
     ending_equity_usd: float
     total_pnl_usd: float
     trades: int
     wins: int
-    win_rate: float
-    after_cost_expectancy_bps: float
+    win_rate: float | None
+    after_cost_expectancy_bps: float | None
     max_marked_equity_drawdown_fraction: float
     liquidations: int
     zero_trade_blocks: int
+    absorbed_loss_usd: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,17 +333,33 @@ class ReplayResult:
     blocks_12h: tuple[AccountingBlock, ...]
 
 
-@dataclass(slots=True)
-class _TimedQuote:
+@dataclass(frozen=True, slots=True)
+class QuoteObservation:
+    """An executable quote together with the age its event declared."""
+
     quote: ExecutableQuote
     declared_age_ns: int
 
+    def is_fresh(self, now_ns: int, max_age_ns: int) -> bool:
+        return self.declared_age_ns + now_ns - self.quote.timestamp_ns <= max_age_ns
 
-@dataclass(slots=True)
-class _TimedMark:
+
+@dataclass(frozen=True, slots=True)
+class _MarkObservation:
     value: float
     timestamp_ns: int
     declared_age_ns: int
+
+    def is_fresh(self, now_ns: int, max_age_ns: int) -> bool:
+        return self.declared_age_ns + now_ns - self.timestamp_ns <= max_age_ns
+
+
+@dataclass(frozen=True, slots=True)
+class _Settlement:
+    gross_pnl_usd: float
+    entry_fee_usd: float
+    exit_fee_usd: float
+    net_pnl_usd: float
 
 
 @dataclass(slots=True)
@@ -330,19 +373,33 @@ class _OpenPosition:
     entry_price: float
     quantity: float
     risk: RiskDecision
-    entry_fee_usd: float
+    max_loss_usd: float
+    deadline_ns: int | None
     equity_before_usd: float
     peak_marked_equity_usd: float
     max_drawdown_fraction: float = 0.0
 
     @property
-    def key(self) -> tuple[str, MarketType, str]:
+    def key(self) -> _InstrumentKey:
         return self.exchange, self.market_type, self.canonical_symbol
+
+    def capped_net(self, settlement: _Settlement) -> float:
+        """Net PnL under isolated margin: the margin and the entry fee are all there is to lose."""
+
+        return max(settlement.net_pnl_usd, -self.max_loss_usd)
+
+    def record_equity(self, equity_usd: float) -> None:
+        self.peak_marked_equity_usd = max(self.peak_marked_equity_usd, equity_usd)
+        self.max_drawdown_fraction = max(
+            self.max_drawdown_fraction,
+            (self.peak_marked_equity_usd - equity_usd) / max(self.peak_marked_equity_usd, 1e-12),
+        )
 
 
 def entry_fill_price(side: Side, quote: ExecutableQuote, policy: ExecutionPolicy) -> float:
     """Return an adverse market-entry fill from executable best quotes."""
 
+    _require_side(side)
     slip = policy.slippage_bps / 10_000.0
     price = quote.ask * (1.0 + slip) if side is Side.LONG else quote.bid * (1.0 - slip)
     _require_finite_positive("entry fill", price)
@@ -352,6 +409,7 @@ def entry_fill_price(side: Side, quote: ExecutableQuote, policy: ExecutionPolicy
 def exit_fill_price(side: Side, quote: ExecutableQuote, policy: ExecutionPolicy) -> float:
     """Return an adverse market-exit fill from executable best quotes."""
 
+    _require_side(side)
     slip = policy.slippage_bps / 10_000.0
     price = quote.bid * (1.0 - slip) if side is Side.LONG else quote.ask * (1.0 + slip)
     _require_finite_positive("exit fill", price)
@@ -361,6 +419,7 @@ def exit_fill_price(side: Side, quote: ExecutableQuote, policy: ExecutionPolicy)
 def linear_gross_pnl(side: Side, quantity: float, entry_price: float, exit_price: float) -> float:
     """Linear futures gross PnL in quote currency."""
 
+    _require_side(side)
     for name, value in (
         ("quantity", quantity),
         ("entry_price", entry_price),
@@ -373,6 +432,44 @@ def linear_gross_pnl(side: Side, quantity: float, entry_price: float, exit_price
     return result
 
 
+def require_linear_market(market_type: MarketType, side: Side) -> None:
+    """Accept linear futures in both directions and SPOT only as a long position."""
+
+    _require_market_type(market_type)
+    _require_side(side)
+    if market_type in {MarketType.PERPETUAL, MarketType.DATED_FUTURE}:
+        return
+    if market_type is MarketType.SPOT and side is Side.LONG:
+        return
+    raise UnsupportedMarketError(
+        f"{side.value} on market type {market_type.value} has no linear accounting model"
+    )
+
+
+def _fee_usd(quantity: float, fill_price: float, fee_rate: float) -> float:
+    return quantity * fill_price * fee_rate
+
+
+def _settle(
+    side: Side,
+    quantity: float,
+    entry_price: float,
+    exit_price: float,
+    *,
+    entry_fee_rate: float,
+    exit_fee_rate: float,
+) -> _Settlement:
+    """The only cost model: entries, exits, marked equity, and label utility all use it."""
+
+    gross = linear_gross_pnl(side, quantity, entry_price, exit_price)
+    entry_fee = _fee_usd(quantity, entry_price, entry_fee_rate)
+    exit_fee = _fee_usd(quantity, exit_price, exit_fee_rate)
+    net = gross - entry_fee - exit_fee
+    if not math.isfinite(net):
+        raise ReplayContractError("after-cost PnL is non-finite")
+    return _Settlement(gross, entry_fee, exit_fee, net)
+
+
 def round_trip_utility(
     side: Side,
     entry_quote: ExecutableQuote,
@@ -380,9 +477,14 @@ def round_trip_utility(
     notional_usd: float,
     policy: ExecutionPolicy,
 ) -> float:
-    """Generic executable after-cost PnL used by replay and future Labels."""
+    """After-cost PnL used by executable labels.
+
+    It equals the net PnL of a replay trade with the same fills unless that trade
+    was liquidated or lost more than its isolated margin.
+    """
 
     _require_finite_positive("notional_usd", notional_usd)
+    require_linear_market(entry_quote.market_type, side)
     if (
         entry_quote.exchange,
         entry_quote.market_type,
@@ -397,18 +499,22 @@ def round_trip_utility(
         raise ReplayContractError("exit quote precedes entry quote")
     entry = entry_fill_price(side, entry_quote, policy)
     exit_ = exit_fill_price(side, exit_quote, policy)
-    quantity = notional_usd / entry
-    gross = linear_gross_pnl(side, quantity, entry, exit_)
-    entry_fee = quantity * entry * policy.entry_fee_rate
-    exit_fee = quantity * exit_ * policy.exit_fee_rate
-    result = gross - entry_fee - exit_fee
-    if not math.isfinite(result):
-        raise ReplayContractError("round-trip utility is non-finite")
-    return result
+    return _settle(
+        side,
+        notional_usd / entry,
+        entry,
+        exit_,
+        entry_fee_rate=policy.entry_fee_rate,
+        exit_fee_rate=policy.exit_fee_rate,
+    ).net_pnl_usd
 
 
 class ReplayEngine:
-    """Deterministic one-position replay over canonical causal events."""
+    """Deterministic one-position replay over canonical causal events.
+
+    Orders at a timestamp execute after every market event of that timestamp, so they
+    see its last quote.  Positions use isolated margin.  See ``docs/execution_replay.md``.
+    """
 
     def __init__(
         self,
@@ -420,6 +526,9 @@ class ReplayEngine:
         self.execution = execution if execution is not None else ExecutionPolicy()
         self.risk = risk if risk is not None else FixedFractionRisk()
         self.replay = replay if replay is not None else ReplayPolicy()
+        _require_fundable_entry_fee(
+            self.risk, self.replay.starting_equity_usd, self.execution.entry_fee_rate
+        )
 
     def run(
         self,
@@ -434,31 +543,35 @@ class ReplayEngine:
         )
         ordered_signals = _sort_signals(signals)
         _require_unique_signal_ids(ordered_signals)
+        for signal in ordered_signals:
+            if signal.action is SignalAction.ENTER:
+                assert signal.side is not None
+                require_linear_market(signal.market_type, signal.side)
         if self.replay.require_explicit_day_ids and utc_day_ids is None:
             raise ReplayContractError("official replay requires explicit UTC day ids")
 
         days = _resolve_days(ordered_events, ordered_signals, utc_day_ids)
-        timeline_values = {event.knowledge_time_ns for event in ordered_events} | {
-            signal.timestamp_ns for signal in ordered_signals
-        }
-        if self.replay.max_holding_ns is not None:
-            timeline_values.update(
-                signal.timestamp_ns + self.replay.max_holding_ns
-                for signal in ordered_signals
-                if signal.action is SignalAction.ENTER
-            )
-        timeline = sorted(timeline_values)
+        # A sorted list is a valid heap; an opened position pushes its own max-hold deadline.
+        timeline = sorted(
+            {event.knowledge_time_ns for event in ordered_events}
+            | {signal.timestamp_ns for signal in ordered_signals}
+        )
         _validate_timeline_days(timeline, days)
+        run_end_ns = timeline[-1] if timeline else 0
 
-        events_by_time: dict[int, list[CausalEvent]] = {}
+        books_by_time: dict[int, list[CausalEvent]] = {}
+        marks_by_time: dict[int, list[CausalEvent]] = {}
         for event in ordered_events:
-            events_by_time.setdefault(event.knowledge_time_ns, []).append(event)
+            if event.channel is Channel.BOOK_TICKER:
+                books_by_time.setdefault(event.knowledge_time_ns, []).append(event)
+            elif event.channel is Channel.MARK_PRICE:
+                marks_by_time.setdefault(event.knowledge_time_ns, []).append(event)
         signals_by_time: dict[int, list[Signal]] = {}
         for signal in ordered_signals:
             signals_by_time.setdefault(signal.timestamp_ns, []).append(signal)
 
-        quotes: dict[tuple[str, MarketType, str], _TimedQuote] = {}
-        marks: dict[tuple[str, MarketType, str], _TimedMark] = {}
+        quotes: dict[_InstrumentKey, QuoteObservation] = {}
+        marks: dict[_InstrumentKey, _MarkObservation] = {}
         records: dict[str, SignalRecord] = {}
         trades: list[Trade] = []
         points: list[EquityPoint] = []
@@ -474,36 +587,26 @@ class ReplayEngine:
                 signal.signal_id, signal.timestamp_ns, status, detail
             )
 
-        def current_quote(key: tuple[str, MarketType, str], now_ns: int) -> ExecutableQuote | None:
+        def current_quote(key: _InstrumentKey, now_ns: int) -> ExecutableQuote | None:
             item = quotes.get(key)
-            if item is None:
+            if item is None or not item.is_fresh(now_ns, self.execution.max_quote_age_ns):
                 return None
-            age = item.declared_age_ns + now_ns - item.quote.timestamp_ns
-            return item.quote if 0 <= age <= self.execution.max_quote_age_ns else None
+            return item.quote
 
-        def current_mark(key: tuple[str, MarketType, str], now_ns: int) -> float | None:
+        def current_mark(key: _InstrumentKey, now_ns: int) -> float | None:
             item = marks.get(key)
-            if item is None:
+            if item is None or not item.is_fresh(now_ns, self.execution.max_mark_age_ns):
                 return None
-            age = item.declared_age_ns + now_ns - item.timestamp_ns
-            return item.value if 0 <= age <= self.execution.max_mark_age_ns else None
+            return item.value
 
-        def append_mark(now_ns: int, event_name: str) -> tuple[ExecutableQuote, float]:
+        def append_mark(now_ns: int, event_name: str) -> ExecutableQuote:
             nonlocal sequence
             assert position is not None
             quote = current_quote(position.key, now_ns)
-            mark = current_mark(position.key, now_ns)
-            if quote is None or mark is None:
-                raise ReplayContractError(
-                    "INVALID_RUN_POST_ENTRY_ACCOUNTING_GAP: fresh quote and mark are required"
-                )
+            if quote is None or current_mark(position.key, now_ns) is None:
+                raise _accounting_gap("fresh quote and mark are required")
             marked = _marked_equity(position, quote, self.execution)
-            position.peak_marked_equity_usd = max(position.peak_marked_equity_usd, marked)
-            position.max_drawdown_fraction = max(
-                position.max_drawdown_fraction,
-                (position.peak_marked_equity_usd - marked)
-                / max(position.peak_marked_equity_usd, 1e-12),
-            )
+            position.record_equity(marked)
             sequence += 1
             points.append(
                 EquityPoint(
@@ -515,26 +618,33 @@ class ReplayEngine:
                     position.side,
                 )
             )
-            return quote, mark
+            return quote
 
-        def close_position(now_ns: int, reason: str, liquidated: bool) -> None:
+        def close_position(now_ns: int, reason: str, liquidation_mark: float | None = None) -> None:
             nonlocal equity, position, sequence
             assert position is not None
-            quote, _ = append_mark(now_ns, "PRE_CLOSE_MARK")
+            liquidated = liquidation_mark is not None
+            quote = append_mark(now_ns, "PRE_CLOSE_MARK")
             exit_price = exit_fill_price(position.side, quote, self.execution)
-            gross = linear_gross_pnl(
-                position.side, position.quantity, position.entry_price, exit_price
+            if liquidation_mark is not None:
+                exit_price = _liquidation_fill_price(position, exit_price, liquidation_mark)
+            settlement = _settle(
+                position.side,
+                position.quantity,
+                position.entry_price,
+                exit_price,
+                entry_fee_rate=self.execution.entry_fee_rate,
+                exit_fee_rate=(
+                    self.execution.liquidation_fee_rate
+                    if liquidated
+                    else self.execution.exit_fee_rate
+                ),
             )
-            exit_notional = position.quantity * exit_price
-            fee_rate = (
-                self.execution.liquidation_fee_rate if liquidated else self.execution.exit_fee_rate
-            )
-            exit_fee = exit_notional * fee_rate
-            raw_net = gross - position.entry_fee_usd - exit_fee
-            net = max(-position.risk.margin_usd, raw_net) if liquidated else raw_net
+            net = position.capped_net(settlement)
             equity_after = position.equity_before_usd + net
             if not math.isfinite(equity_after):
                 raise ReplayContractError("non-finite equity after close")
+            position.record_equity(equity_after)
             trade = Trade(
                 signal_id=position.signal_id,
                 exchange=position.exchange,
@@ -549,10 +659,11 @@ class ReplayEngine:
                 margin_usd=position.risk.margin_usd,
                 leverage=position.risk.leverage,
                 entry_notional_usd=position.quantity * position.entry_price,
-                exit_notional_usd=exit_notional,
-                entry_fee_usd=position.entry_fee_usd,
-                exit_fee_usd=exit_fee,
-                gross_pnl_usd=gross,
+                exit_notional_usd=position.quantity * exit_price,
+                entry_fee_usd=settlement.entry_fee_usd,
+                exit_fee_usd=settlement.exit_fee_usd,
+                gross_pnl_usd=settlement.gross_pnl_usd,
+                absorbed_loss_usd=net - settlement.net_pnl_usd,
                 net_pnl_usd=net,
                 equity_before_usd=position.equity_before_usd,
                 equity_after_usd=equity_after,
@@ -582,39 +693,55 @@ class ReplayEngine:
             )
             position = None
 
-        for timestamp in timeline:
-            for event in events_by_time.get(timestamp, []):
-                key = (event.exchange, event.market_type, event.canonical_symbol)
-                if event.channel in {Channel.BOOK_TICKER, Channel.MARK_PRICE} and (
-                    not event.channel_available
-                    or not event.channel_ready
-                    or event.reset_required
-                    or event.gap_before
-                ):
-                    if event.channel is Channel.BOOK_TICKER:
-                        quotes.pop(key, None)
-                    else:
-                        marks.pop(key, None)
-                    if position is not None and position.key == key:
-                        raise ReplayContractError(
-                            "INVALID_RUN_POST_ENTRY_ACCOUNTING_GAP: canonical stream reset"
-                        )
-                    continue
-                if event.channel is Channel.BOOK_TICKER:
-                    quotes[key] = _quote_from_event(event)
-                elif event.channel is Channel.MARK_PRICE:
-                    marks[key] = _mark_from_event(event)
+        previous_timestamp: int | None = None
+        while timeline:
+            timestamp = heapq.heappop(timeline)
+            if timestamp == previous_timestamp:
+                continue
+            previous_timestamp = timestamp
+            held = position.key if position is not None else None
 
-            if position is not None:
-                quote, mark = append_mark(timestamp, "OPEN_MARK")
-                if _is_liquidated(position, mark, self.execution):
-                    close_position(timestamp, "LIQUIDATION", True)
-                elif (
-                    self.replay.max_holding_ns is not None
-                    and timestamp - position.entry_time_ns >= self.replay.max_holding_ns
-                ):
-                    del quote
-                    close_position(timestamp, "MAX_HOLD", False)
+            settled_books: dict[_InstrumentKey, CausalEvent] = {}
+            for event in books_by_time.get(timestamp, []):
+                key = _instrument_key(event)
+                if key == held and is_stream_lost(event):
+                    raise _accounting_gap("canonical stream reset or unusable")
+                settled_books[key] = event
+            for key, event in settled_books.items():
+                quote_observation = observe_quote(event)
+                if key == held:
+                    if quote_observation is None:
+                        raise _accounting_gap("locked or crossed book")
+                    if current_quote(key, timestamp) is None:
+                        raise _accounting_gap("quotes are further apart than max_quote_age_ns")
+                if quote_observation is None:
+                    quotes.pop(key, None)
+                else:
+                    quotes[key] = quote_observation
+
+            held_marks: list[float] = []
+            for event in marks_by_time.get(timestamp, []):
+                key = _instrument_key(event)
+                if is_stream_lost(event):
+                    if key == held:
+                        raise _accounting_gap("canonical stream reset or unusable")
+                    marks.pop(key, None)
+                    continue
+                mark_observation = _mark_from_event(event)
+                if key == held:
+                    if current_mark(key, timestamp) is None:
+                        raise _accounting_gap("marks are further apart than max_mark_age_ns")
+                    held_marks.append(mark_observation.value)
+                marks[key] = mark_observation
+
+            if position is not None and (held in settled_books or held_marks):
+                append_mark(timestamp, "OPEN_MARK")
+                for mark in held_marks:
+                    if _is_liquidated(position, mark, self.execution):
+                        close_position(timestamp, "LIQUIDATION", mark)
+                        break
+            if position is not None and position.deadline_ns == timestamp:
+                close_position(timestamp, "MAX_HOLD")
 
             timestamp_signals = signals_by_time.get(timestamp, [])
             exit_signals = [
@@ -627,14 +754,12 @@ class ReplayEngine:
             for signal in exit_signals:
                 if position is None:
                     record(signal, SignalStatus.NO_POSITION, "no open position")
-                elif (
-                    signal.exchange,
-                    signal.market_type,
-                    signal.canonical_symbol,
-                ) != position.key:
+                elif _instrument_key(signal) != position.key:
                     record(signal, SignalStatus.POSITION_MISMATCH, "exit identity mismatch")
+                elif signal.side is not None and signal.side is not position.side:
+                    record(signal, SignalStatus.POSITION_MISMATCH, "exit side mismatch")
                 else:
-                    close_position(timestamp, "SIGNAL_EXIT", False)
+                    close_position(timestamp, "SIGNAL_EXIT")
                     record(signal, SignalStatus.EXECUTED, "position closed")
 
             if equity <= 0.0:
@@ -648,7 +773,7 @@ class ReplayEngine:
 
             tradable: list[tuple[Signal, ExecutableQuote, float]] = []
             for signal in enter_signals:
-                key = (signal.exchange, signal.market_type, signal.canonical_symbol)
+                key = _instrument_key(signal)
                 candidate_quote = current_quote(key, timestamp)
                 candidate_mark = current_mark(key, timestamp)
                 if candidate_quote is None or candidate_mark is None:
@@ -679,17 +804,30 @@ class ReplayEngine:
             if decision is None:
                 record(winner, SignalStatus.RISK_REJECTED, "risk model rejected signal")
                 continue
+            if (
+                winner.market_type is MarketType.SPOT
+                and decision.notional_usd > decision.margin_usd
+            ):
+                raise UnsupportedMarketError("leveraged SPOT position has no accounting model")
             assert winner.side is not None
             entry_price = entry_fill_price(winner.side, quote, self.execution)
             quantity = decision.notional_usd / entry_price
-            entry_fee = decision.notional_usd * self.execution.entry_fee_rate
-            if decision.margin_usd + entry_fee > equity + 1e-9:
+            entry_cost = decision.margin_usd + _fee_usd(
+                quantity, entry_price, self.execution.entry_fee_rate
+            )
+            if not _is_fundable(entry_cost, equity):
                 record(
                     winner,
                     SignalStatus.RISK_REJECTED,
                     "margin plus entry fee exceeds equity",
                 )
                 continue
+            deadline: int | None = None
+            if self.replay.max_holding_ns is not None:
+                deadline = timestamp + self.replay.max_holding_ns
+                if deadline <= run_end_ns:
+                    _validate_timeline_days([deadline], days)
+                    heapq.heappush(timeline, deadline)
             position = _OpenPosition(
                 signal_id=winner.signal_id,
                 exchange=winner.exchange,
@@ -700,34 +838,31 @@ class ReplayEngine:
                 entry_price=entry_price,
                 quantity=quantity,
                 risk=decision,
-                entry_fee_usd=entry_fee,
+                max_loss_usd=min(entry_cost, equity),
+                deadline_ns=deadline,
                 equity_before_usd=equity,
                 peak_marked_equity_usd=equity,
             )
             append_mark(timestamp, "OPEN")
             record(winner, SignalStatus.EXECUTED, "position opened")
             if _is_liquidated(position, winner_mark, self.execution):
-                close_position(timestamp, "LIQUIDATION", True)
+                close_position(timestamp, "LIQUIDATION", winner_mark)
 
         if position is not None:
+            # Only the end of the run is a normal end: data that stops earlier leaves the
+            # outcome unknown.
+            if (
+                current_quote(position.key, run_end_ns) is None
+                or current_mark(position.key, run_end_ns) is None
+            ):
+                raise _accounting_gap(
+                    f"{position.canonical_symbol} quotes or marks stop before the run ends"
+                )
             if not self.replay.close_open_position_at_end:
                 raise ReplayContractError("replay ended with an open position")
-            if not timeline:
-                raise ReplayContractError("cannot close position without timeline")
-            close_position(timeline[-1], "END_OF_REPLAY", False)
+            close_position(run_end_ns, "END_OF_REPLAY")
 
-        signal_records = tuple(
-            records.get(
-                signal.signal_id,
-                SignalRecord(
-                    signal.signal_id,
-                    signal.timestamp_ns,
-                    SignalStatus.DATA_NOT_READY,
-                    "signal was not processed",
-                ),
-            )
-            for signal in ordered_signals
-        )
+        signal_records = tuple(records[signal.signal_id] for signal in ordered_signals)
         blocks = _accounting_blocks(days, points, trades, self.replay.starting_equity_usd)
         _validate_accounting(equity, self.replay.starting_equity_usd, trades, blocks, points)
         metrics = _metrics(self.replay.starting_equity_usd, equity, trades, blocks, points)
@@ -762,6 +897,34 @@ def _validate_risk_parameters(
         raise ReplayContractError("maintenance margin rate must be within [0, 1)")
 
 
+def _require_fundable_entry_fee(
+    risk: RiskModel, starting_equity_usd: float, entry_fee_rate: float
+) -> None:
+    """Reject built-in sizing whose largest first position could not pay its entry fee.
+
+    Later entries are checked one by one: because of the notional cap, the answer depends on
+    the equity at that time.
+    """
+
+    if isinstance(risk, FixedFractionRisk):
+        fraction = risk.margin_fraction
+    elif isinstance(risk, AdaptiveConfidenceRisk):
+        fraction = risk.maximum_margin_fraction
+    else:
+        return
+    margin = starting_equity_usd * fraction
+    notional = min(margin * risk.leverage, risk.max_notional_usd)
+    if not _is_fundable(margin + notional * entry_fee_rate, starting_equity_usd):
+        raise ReplayContractError(
+            "margin fraction leaves no equity for the entry fee: "
+            "margin + notional * entry_fee_rate must not exceed the starting equity"
+        )
+
+
+def _is_fundable(entry_cost_usd: float, equity_usd: float) -> bool:
+    return entry_cost_usd <= equity_usd * (1.0 + 1e-12)
+
+
 def _risk_decision(
     equity_usd: float,
     margin_fraction: float,
@@ -780,24 +943,45 @@ def _risk_decision(
     return RiskDecision(margin, leverage, notional, maintenance_margin_rate)
 
 
-def executable_quote_from_event(event: CausalEvent) -> ExecutableQuote:
-    """Convert one ready canonical book-ticker event into an executable quote.
+def is_stream_lost(event: CausalEvent) -> bool:
+    """Return whether an event leaves its channel without continuous, usable state."""
 
-    This is the shared adapter for Replay and executable labels.  Availability,
-    readiness, channel identity, and reset handling remain the caller's
-    responsibility because they depend on the surrounding causal stream.
+    return (
+        not event.channel_available
+        or not event.channel_ready
+        or event.reset_required
+        or event.gap_before
+        or event.rejected_by_quality
+    )
+
+
+def observe_quote(event: CausalEvent) -> QuoteObservation | None:
+    """Return the quote a BOOK_TICKER event leaves behind, or ``None`` if none is executable.
+
+    This is the shared adapter for Replay and executable labels.  A lost stream and
+    a locked or crossed book have no executable quote; a malformed ready event raises.
     """
+
+    if is_stream_lost(event):
+        return None
+    if event.quality.crossed is True or event.quality.locked is True:
+        return None
+    bid, ask = _book_prices(event)
+    if ask <= bid:
+        return None
+    return QuoteObservation(executable_quote_from_event(event), _age_ns(event))
+
+
+def executable_quote_from_event(event: CausalEvent) -> ExecutableQuote:
+    """Convert one ready canonical book-ticker event into an executable quote or raise."""
 
     if event.channel is not Channel.BOOK_TICKER:
         raise ReplayContractError("executable quote requires a BOOK_TICKER event")
-    if not event.channel_available or not event.channel_ready or event.reset_required:
-        raise ReplayContractError("executable quote requires ready, available stream state")
-    if event.payload is None:
-        raise ReplayContractError("ready BOOK_TICKER event requires payload")
-    if event.quality.crossed is True:
-        raise ReplayContractError("crossed BOOK_TICKER cannot be executed")
-    bid = _payload_number(event.payload, "bid_price")
-    ask = _payload_number(event.payload, "ask_price")
+    if is_stream_lost(event):
+        raise ReplayContractError("executable quote requires a ready, continuous, usable stream")
+    if event.quality.crossed is True or event.quality.locked is True:
+        raise ReplayContractError("locked or crossed BOOK_TICKER cannot be executed")
+    bid, ask = _book_prices(event)
     return ExecutableQuote(
         event.exchange,
         event.market_type,
@@ -808,16 +992,22 @@ def executable_quote_from_event(event: CausalEvent) -> ExecutableQuote:
     )
 
 
-def _quote_from_event(event: CausalEvent) -> _TimedQuote:
-    return _TimedQuote(executable_quote_from_event(event), _age_ns(event))
+def _book_prices(event: CausalEvent) -> tuple[float, float]:
+    if event.payload is None:
+        raise ReplayContractError("ready BOOK_TICKER event requires payload")
+    bid = _payload_number(event.payload, "bid_price")
+    ask = _payload_number(event.payload, "ask_price")
+    _require_finite_positive("bid", bid)
+    _require_finite_positive("ask", ask)
+    return bid, ask
 
 
-def _mark_from_event(event: CausalEvent) -> _TimedMark:
+def _mark_from_event(event: CausalEvent) -> _MarkObservation:
     if event.payload is None:
         raise ReplayContractError("ready MARK_PRICE event requires payload")
     value = _payload_number(event.payload, "mark_price")
     _require_finite_positive("mark_price", value)
-    return _TimedMark(value, event.knowledge_time_ns, _age_ns(event))
+    return _MarkObservation(value, event.knowledge_time_ns, _age_ns(event))
 
 
 def _payload_number(payload: dict[str, JsonValue], name: str) -> float:
@@ -844,23 +1034,49 @@ def _marked_equity(
     quote: ExecutableQuote,
     execution: ExecutionPolicy,
 ) -> float:
-    exit_price = exit_fill_price(position.side, quote, execution)
-    gross = linear_gross_pnl(position.side, position.quantity, position.entry_price, exit_price)
-    exit_fee = position.quantity * exit_price * execution.exit_fee_rate
-    value = position.equity_before_usd + gross - position.entry_fee_usd - exit_fee
+    """Equity if the position were closed now at the book, after costs and the loss limit."""
+
+    settlement = _settle(
+        position.side,
+        position.quantity,
+        position.entry_price,
+        exit_fill_price(position.side, quote, execution),
+        entry_fee_rate=execution.entry_fee_rate,
+        exit_fee_rate=execution.exit_fee_rate,
+    )
+    value = position.equity_before_usd + position.capped_net(settlement)
     if not math.isfinite(value):
         raise ReplayContractError("marked equity is non-finite")
     return value
 
 
 def _is_liquidated(position: _OpenPosition, mark_price: float, execution: ExecutionPolicy) -> bool:
-    _require_finite_positive("mark_price", mark_price)
     gross = linear_gross_pnl(position.side, position.quantity, position.entry_price, mark_price)
-    mark_notional = position.quantity * mark_price
-    liquidation_fee = mark_notional * execution.liquidation_fee_rate
-    collateral = position.risk.margin_usd + gross - position.entry_fee_usd - liquidation_fee
-    maintenance = mark_notional * position.risk.maintenance_margin_rate
+    liquidation_fee = _fee_usd(position.quantity, mark_price, execution.liquidation_fee_rate)
+    collateral = position.risk.margin_usd + gross - liquidation_fee
+    maintenance = position.quantity * mark_price * position.risk.maintenance_margin_rate
     return collateral <= maintenance
+
+
+def _liquidation_fill_price(
+    position: _OpenPosition, book_fill_price: float, mark_price: float
+) -> float:
+    """Worst of the book fill, the triggering mark, and the entry price.
+
+    A lagging book therefore cannot improve a liquidation, and because the gross PnL
+    is never positive a liquidation cannot book a profit.
+    """
+
+    worst = min if position.side is Side.LONG else max
+    return worst(book_fill_price, mark_price, position.entry_price)
+
+
+def _instrument_key(item: CausalEvent | Signal) -> _InstrumentKey:
+    return item.exchange, item.market_type, item.canonical_symbol
+
+
+def _accounting_gap(detail: str) -> ReplayContractError:
+    return ReplayContractError(f"INVALID_RUN_POST_ENTRY_ACCOUNTING_GAP: {detail}")
 
 
 def _sort_signals(signals: Iterable[Signal]) -> list[Signal]:
@@ -915,10 +1131,10 @@ def _accounting_blocks(
 ) -> tuple[AccountingBlock, ...]:
     ordered = sorted(points, key=lambda point: (point.timestamp_ns, point.sequence))
 
-    def equity_at(timestamp_ns: int) -> float:
+    def equity_before(boundary_ns: int) -> float:
         result = starting_equity
         for point in ordered:
-            if point.timestamp_ns > timestamp_ns:
+            if point.timestamp_ns >= boundary_ns:
                 break
             result = point.equity_marked_usd
         return result
@@ -930,7 +1146,7 @@ def _accounting_blocks(
             start = day * NANOSECONDS_PER_DAY + half * NANOSECONDS_PER_12H
             end = start + NANOSECONDS_PER_12H
             equity_start = previous_end
-            equity_end = equity_at(end)
+            equity_end = equity_before(end)
             blocks.append(
                 AccountingBlock(
                     day_id=day,
@@ -960,14 +1176,28 @@ def _validate_accounting(
     values.extend(block.pnl_usd for block in blocks)
     if not all(math.isfinite(value) for value in values):
         raise ReplayContractError("non-finite accounting output")
-    trade_total = sum(trade.net_pnl_usd for trade in trades)
+    for trade in trades:
+        costs = [
+            trade.gross_pnl_usd,
+            -trade.entry_fee_usd,
+            -trade.exit_fee_usd,
+            trade.absorbed_loss_usd,
+        ]
+        if not _reconciles(costs, trade.net_pnl_usd, max(abs(value) for value in costs)):
+            raise ReplayContractError("trade costs do not reconcile to net PnL")
     total = ending_equity - starting_equity
-    if not math.isclose(trade_total, total, rel_tol=0.0, abs_tol=1e-8):
+    scale = max([starting_equity, *(abs(point.equity_marked_usd) for point in points)])
+    if not _reconciles([trade.net_pnl_usd for trade in trades], total, scale):
         raise ReplayContractError("trade ledger does not reconcile to ending equity")
-    if blocks:
-        block_total = sum(block.pnl_usd for block in blocks)
-        if not math.isclose(block_total, total, rel_tol=0.0, abs_tol=1e-8):
-            raise ReplayContractError("12-hour blocks do not reconcile to ending equity")
+    if blocks and not _reconciles([block.pnl_usd for block in blocks], total, scale):
+        raise ReplayContractError("12-hour blocks do not reconcile to ending equity")
+
+
+def _reconciles(terms: list[float], total: float, scale: float) -> bool:
+    """Compare a ledger with its total, allowing one rounding error per term at ``scale``."""
+
+    tolerance = 4.0 * sys.float_info.epsilon * (len(terms) + 1) * scale
+    return abs(math.fsum(terms) - total) <= tolerance
 
 
 def _metrics(
@@ -986,11 +1216,12 @@ def _metrics(
         total_pnl_usd=ending_equity - starting_equity,
         trades=len(trades),
         wins=sum(value > 0.0 for value in pnl),
-        win_rate=sum(value > 0.0 for value in pnl) / len(pnl) if pnl else 0.0,
-        after_cost_expectancy_bps=(10_000.0 * sum(pnl) / notional) if notional else 0.0,
+        win_rate=sum(value > 0.0 for value in pnl) / len(pnl) if pnl else None,
+        after_cost_expectancy_bps=10_000.0 * sum(pnl) / notional if pnl else None,
         max_marked_equity_drawdown_fraction=max_drawdown,
         liquidations=sum(trade.liquidated for trade in trades),
         zero_trade_blocks=sum(block.entries == 0 for block in blocks),
+        absorbed_loss_usd=math.fsum(trade.absorbed_loss_usd for trade in trades),
     )
 
 
@@ -1004,6 +1235,16 @@ def _max_drawdown(points: list[EquityPoint]) -> float:
     return worst
 
 
+def _require_side(side: Side) -> None:
+    if not isinstance(side, Side):
+        raise ReplayContractError("side must use the Side enum")
+
+
+def _require_market_type(market_type: MarketType) -> None:
+    if not isinstance(market_type, MarketType):
+        raise ReplayContractError("market_type must use the canonical MarketType enum")
+
+
 def _require_finite_positive(name: str, value: float) -> None:
     if not math.isfinite(value) or value <= 0.0:
         raise ReplayContractError(f"{name} must be finite and positive")
@@ -1015,6 +1256,7 @@ __all__ = [
     "ExecutableQuote",
     "ExecutionPolicy",
     "FixedFractionRisk",
+    "QuoteObservation",
     "ReplayContractError",
     "ReplayEngine",
     "ReplayMetrics",
@@ -1028,9 +1270,13 @@ __all__ = [
     "SignalRecord",
     "SignalStatus",
     "Trade",
+    "UnsupportedMarketError",
     "entry_fill_price",
     "executable_quote_from_event",
     "exit_fill_price",
+    "is_stream_lost",
     "linear_gross_pnl",
+    "observe_quote",
+    "require_linear_market",
     "round_trip_utility",
 ]

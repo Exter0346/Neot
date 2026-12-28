@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 
 from neot.data.contracts import (
+    MAX_CLOCK_SKEW_NS,
+    ORDER_BOOK_CHANNELS,
     CausalEvent,
     Channel,
     ContractError,
@@ -18,32 +21,66 @@ from neot.data.contracts import (
     ReplayQuality,
     SourceSequence,
     TimeBasis,
+    elapsed_ms,
+    json_object,
+    require_int,
+    require_one_time_unit,
 )
+
+_NUMERIC_SEQUENCE = re.compile(r"-?[0-9]+")
+
+
+def normalize_sequence(value: SourceSequence) -> SourceSequence:
+    """Return the integer behind a decimal string; other text stays opaque.
+
+    Ordering, duplicate detection, and gap detection all compare this form, so ``5``, ``"5"``,
+    and ``"05"`` are one sequence everywhere.
+    """
+
+    if isinstance(value, str) and _NUMERIC_SEQUENCE.fullmatch(value):
+        try:
+            return int(value)
+        except ValueError as error:
+            raise ContractError("source sequence has too many digits") from error
+    return value
 
 
 def _sequence_key(value: SourceSequence) -> tuple[int, int, str]:
-    if value is None:
+    normalized = normalize_sequence(value)
+    if normalized is None:
         return 2, 0, ""
-    if isinstance(value, int):
-        return 0, value, ""
-    try:
-        return 0, int(value), ""
-    except ValueError:
-        return 1, 0, value
+    if isinstance(normalized, int):
+        return 0, normalized, ""
+    return 1, 0, normalized
 
 
-def stream_key(event: CausalEvent) -> tuple[str, ...]:
-    """Return the identity within which source sequences are comparable."""
-
+def _identity(event: CausalEvent, channel: str) -> tuple[str, ...]:
     return (
         event.exchange,
         event.market_type.value,
         event.canonical_symbol,
-        event.channel.value,
+        channel,
         event.provenance.source_id,
         event.provenance.revision,
         event.provenance.remote_path,
     )
+
+
+def stream_key(event: CausalEvent) -> tuple[str, ...]:
+    """Return the per-channel identity of one source stream."""
+
+    return _identity(event, event.channel.value)
+
+
+def state_key(event: CausalEvent) -> tuple[str, ...]:
+    """Return the identity of the market state an event updates.
+
+    Snapshots and deltas of one book update the same state. They share one order and one
+    ``source_order`` numbering; every other channel is a state of its own.
+    """
+
+    book = event.channel in ORDER_BOOK_CHANNELS
+    return _identity(event, "order_book" if book else event.channel.value)
 
 
 def causal_order_key(event: CausalEvent) -> tuple[object, ...]:
@@ -51,7 +88,7 @@ def causal_order_key(event: CausalEvent) -> tuple[object, ...]:
 
     return (
         event.knowledge_time_ns,
-        *stream_key(event),
+        *state_key(event),
         *_sequence_key(event.source_sequence),
         event.source_order,
         event.event_id,
@@ -59,9 +96,14 @@ def causal_order_key(event: CausalEvent) -> tuple[object, ...]:
 
 
 def sort_causal(events: Iterable[CausalEvent]) -> list[CausalEvent]:
-    """Validate event identities and return a deterministic causal order."""
+    """Validate event identities and return a deterministic causal order.
+
+    An unavailable event may repeat the sequence of an available one: a gap marker names the
+    message that revealed the gap, it does not carry that message.
+    """
 
     rows = list(events)
+    require_one_time_unit((event.knowledge_time_ns for event in rows), "causal stream")
     ids = [event.event_id for event in rows]
     if len(ids) != len(set(ids)):
         raise ContractError("duplicate event_id in causal stream")
@@ -70,7 +112,7 @@ def sort_causal(events: Iterable[CausalEvent]) -> list[CausalEvent]:
     seen_orders: set[tuple[tuple[str, ...], int]] = set()
     seen_sequences: set[tuple[tuple[str, ...], SourceSequence]] = set()
     for event in rows:
-        key = stream_key(event)
+        key = state_key(event)
         previous_basis = time_bases.setdefault(key, event.provenance.time_basis)
         if event.provenance.time_basis is not previous_basis:
             raise ContractError("one logical stream cannot mix time bases")
@@ -78,8 +120,8 @@ def sort_causal(events: Iterable[CausalEvent]) -> list[CausalEvent]:
         if order_identity in seen_orders:
             raise ContractError("duplicate source_order within a causal stream")
         seen_orders.add(order_identity)
-        if event.source_sequence is not None:
-            identity = (key, event.source_sequence)
+        if event.source_sequence is not None and event.channel_available:
+            identity = (stream_key(event), normalize_sequence(event.source_sequence))
             if identity in seen_sequences:
                 raise ContractError("duplicate source_sequence within a causal stream")
             seen_sequences.add(identity)
@@ -113,38 +155,75 @@ def validate_consumed_streams(events: Iterable[CausalEvent], channels: frozenset
             raise ContractError("consumed instrument channels cannot mix time bases")
 
 
+def _knowledge_time_ns(
+    basis: TimeBasis, exchange_event_time_ns: int, receive_time_ns: int | None
+) -> int:
+    event_time_ns = require_int(exchange_event_time_ns, "exchange_event_time_ns")
+    if basis is not TimeBasis.OBSERVED_TIME:
+        return event_time_ns
+    if receive_time_ns is None:
+        raise ContractError("observed_time event requires receive_time_ns")
+    return max(event_time_ns, require_int(receive_time_ns, "receive_time_ns"))
+
+
+def require_clock_skew(max_clock_skew_ns: int) -> None:
+    """Reject a skew bound that the contract itself would override."""
+
+    if not 0 <= require_int(max_clock_skew_ns, "max_clock_skew_ns") <= MAX_CLOCK_SKEW_NS:
+        raise ContractError(f"max_clock_skew_ns must be within [0, {MAX_CLOCK_SKEW_NS}]")
+
+
 def deterministic_event_id(
     *,
+    exchange: str,
+    market_type: MarketType,
+    canonical_symbol: str,
+    exchange_symbol: str,
     provenance: Provenance,
     channel: Channel,
     exchange_event_time_ns: int,
+    source_order: int,
     payload: Mapping[str, JsonValue] | None,
     receive_time_ns: int | None = None,
 ) -> str:
-    observed = provenance.time_basis is TimeBasis.OBSERVED_TIME
-    if observed and receive_time_ns is None:
-        raise ContractError("observed_time event requires receive_time_ns")
+    """Hash the instrument, source row, publication time, and content of an event.
+
+    An event without a payload has no content of its own, so its ``source_order`` identifies it.
+    The order of an event with a payload is not part of its identity: ingesting one source row
+    twice yields one ID.
+    """
+
     material = {
+        "exchange": exchange,
+        "market_type": market_type,
+        "canonical_symbol": canonical_symbol,
+        "exchange_symbol": exchange_symbol,
         "time_basis": provenance.time_basis.value,
-        "knowledge_time_ns": max(exchange_event_time_ns, receive_time_ns)
-        if observed and receive_time_ns is not None
-        else exchange_event_time_ns,
+        "knowledge_time_ns": _knowledge_time_ns(
+            provenance.time_basis, exchange_event_time_ns, receive_time_ns
+        ),
         "source_id": provenance.source_id,
         "source_revision": provenance.revision,
         "source_remote_path": provenance.remote_path,
         "source_sha256": provenance.sha256,
         "raw_row_index": provenance.raw_row_index,
-        "channel": channel.value,
+        "channel": channel,
         "exchange_event_time_ns": exchange_event_time_ns,
         "payload": payload,
+        "marker_source_order": require_int(source_order, "source_order")
+        if payload is None
+        else None,
     }
-    encoded = json.dumps(
-        material,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
+    try:
+        encoded = json.dumps(
+            material,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except ValueError as error:
+        raise ContractError("event content has no canonical JSON form") from error
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -161,7 +240,7 @@ def build_event(
     payload: Mapping[str, JsonValue] | None,
     available: bool = True,
     ready: bool = True,
-    age_ms: float | None = 0.0,
+    age_ms: float | None = None,
     gap_before: bool = False,
     reset_required: bool = False,
     quality: QualityFlags | None = None,
@@ -169,16 +248,38 @@ def build_event(
     receive_time_ns: int | None = None,
     source_sequence: SourceSequence = None,
     previous_source_sequence: SourceSequence = None,
+    max_clock_skew_ns: int = MAX_CLOCK_SKEW_NS,
 ) -> CausalEvent:
-    clean_payload = None if payload is None else dict(payload)
+    """Build one event with a deterministic ID and its own copy of the payload.
+
+    ``age_ms=None`` declares the measured delay between the exchange event and its knowledge
+    time, which is zero in historical-event-time mode. Pass a larger age when the source reports
+    one. ``max_clock_skew_ns`` can tighten the bound of the contract; a wider one is an error.
+
+    ``reset_required`` without ``gap_before`` says more than a gap: the source starts its sequence
+    numbers and trade IDs over, so earlier ones no longer constrain what follows.
+    """
+
+    require_clock_skew(max_clock_skew_ns)
+    clean_payload = None if payload is None else json_object(payload, "payload")
     event_id = deterministic_event_id(
+        exchange=exchange,
+        market_type=market_type,
+        canonical_symbol=canonical_symbol,
+        exchange_symbol=exchange_symbol,
         provenance=provenance,
         channel=channel,
         exchange_event_time_ns=exchange_event_time_ns,
+        source_order=source_order,
         payload=clean_payload,
         receive_time_ns=receive_time_ns,
     )
-    return CausalEvent(
+    if available and age_ms is None:
+        age_ms = elapsed_ms(
+            exchange_event_time_ns,
+            _knowledge_time_ns(provenance.time_basis, exchange_event_time_ns, receive_time_ns),
+        )
+    event = CausalEvent(
         event_id=event_id,
         exchange=exchange,
         market_type=market_type,
@@ -200,6 +301,13 @@ def build_event(
         source_sequence=source_sequence,
         previous_source_sequence=previous_source_sequence,
     )
+    if (
+        provenance.time_basis is TimeBasis.OBSERVED_TIME
+        and receive_time_ns is not None
+        and exchange_event_time_ns - receive_time_ns > max_clock_skew_ns
+    ):
+        raise ContractError("receive_time_ns precedes the exchange event beyond clock skew")
+    return event
 
 
 def gap_event(template: CausalEvent, *, source_order: int, reason: str) -> CausalEvent:
@@ -309,7 +417,9 @@ __all__ = [
     "causal_order_key",
     "deterministic_event_id",
     "gap_event",
+    "normalize_sequence",
     "sort_causal",
+    "state_key",
     "stream_key",
     "validate_consumed_streams",
 ]

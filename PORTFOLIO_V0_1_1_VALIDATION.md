@@ -1,5 +1,8 @@
 # NEOT V0.1.1 engineering validation
 
+> Dated record of version 0.1.1. The current version is 0.2.0; [CHANGELOG.md](CHANGELOG.md) lists
+> what has changed since.
+
 Validation date: 2026-10-06
 
 V0.1.1 is a bounded engineering bugfix release. It selectively incorporates independently
@@ -28,7 +31,7 @@ research hypotheses, or historical validation evidence. The historical
 
 - Market events use `neot_causal_market/v2`; V1 artifacts are rejected rather than silently
   reinterpreted.
-- Causal panels use `neot_causal_panel/v2` and declare a `time_basis`.
+- Causal panels use `neot_causal_panel/v2` (0.1.1; 0.2.0 uses v3) and declare a `time_basis`.
 - `TimeBasis.HISTORICAL_EVENT_TIME` is explicit offline reconstruction;
   `TimeBasis.OBSERVED_TIME` requires receive time and uses
   `max(exchange_event_time, receive_time)` as knowledge time.
@@ -48,12 +51,12 @@ The repository's CI-equivalent release commands passed against the final functio
 - compileall: **PASS**;
 - isolated sdist/wheel build: **PASS** for version 0.1.1;
 - fresh wheel install/import: **PASS**;
-- installed schema checks: `neot_causal_market/v2`, `neot_causal_panel/v2`;
+- installed schema checks for 0.1.1: `neot_causal_market/v2`, `neot_causal_panel/v2`;
 - five offline synthetic examples: **PASS**.
 
-The same quality workflow must also pass on GitHub after publication. Security, path, private
-identifier, large-file, tracked-file, and manifest scans are publication gates and are reported
-in the release handoff rather than embedded as private evidence.
+The same quality workflow runs on GitHub for every push and pull request. Security, path, private
+identifier, large-file, tracked-file, and manifest scans are separate publication gates; their
+reports are not part of this repository.
 
 ## Remaining limitations
 

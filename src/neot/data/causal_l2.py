@@ -1,8 +1,11 @@
 """Fail-closed causal L2 snapshot/delta reconstruction.
 
 The order book is unavailable until a complete snapshot is observed.  Any
-explicit gap, sequence discontinuity, empty side, or crossed/locked state
-invalidates it until another complete valid snapshot arrives.
+explicit gap, sequence discontinuity, late or outdated event, empty side, or
+crossed/locked state invalidates it until another complete valid snapshot arrives.
+
+A malformed event raises, but it invalidates the book first: no event of the
+stream can be refused and leave the previous book ready.
 """
 
 from __future__ import annotations
@@ -10,9 +13,22 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation, localcontext
 
-from neot.data.contracts import CausalEvent, Channel, ContractError, JsonValue, TimeBasis
+from neot.data.canonical_events import causal_order_key, normalize_sequence, state_key
+from neot.data.contracts import (
+    ORDER_BOOK_CHANNELS,
+    CausalEvent,
+    Channel,
+    ContractError,
+    JsonValue,
+    TimeBasis,
+    require_one_time_unit,
+)
+
+# Fixed precision, so a summary does not depend on the decimal context of the caller. Nothing
+# traps: an overflow ends as a non-finite total, which is rejected.
+_BAND_CONTEXT = Context(prec=64, traps=[])
 
 
 class L2ReconstructionError(ContractError):
@@ -63,37 +79,8 @@ class BandSummary:
     notional_imbalance: Decimal
 
 
-def _sequence_key(value: int | str | None) -> tuple[int, int, str]:
-    if value is None:
-        return 2, 0, ""
-    if isinstance(value, int):
-        return 0, value, ""
-    try:
-        return 0, int(value), ""
-    except ValueError:
-        return 1, 0, value
-
-
 def _book_stream_key(event: CausalEvent) -> tuple[str, ...]:
-    return (
-        event.exchange,
-        event.market_type.value,
-        event.canonical_symbol,
-        event.provenance.source_id,
-        event.provenance.revision,
-        event.provenance.remote_path,
-        event.provenance.time_basis.value,
-    )
-
-
-def _book_order_key(event: CausalEvent) -> tuple[object, ...]:
-    return (
-        event.knowledge_time_ns,
-        *_book_stream_key(event),
-        *_sequence_key(event.source_sequence),
-        event.source_order,
-        event.event_id,
-    )
+    return (*state_key(event), event.provenance.time_basis.value)
 
 
 def _decimal(value: object, name: str, *, allow_zero: bool) -> Decimal:
@@ -103,8 +90,7 @@ def _decimal(value: object, name: str, *, allow_zero: bool) -> Decimal:
         result = Decimal(str(value))
     except InvalidOperation as error:
         raise L2ReconstructionError(f"{name} is not a valid decimal") from error
-    minimum_ok = result >= 0 if allow_zero else result > 0
-    if not result.is_finite() or not minimum_ok:
+    if not result.is_finite() or result < 0 or (result == 0 and not allow_zero):
         qualifier = "non-negative" if allow_zero else "positive"
         raise L2ReconstructionError(f"{name} must be finite and {qualifier}")
     return result
@@ -120,8 +106,8 @@ def _parse_level(value: object, *, allow_zero: bool) -> BookLevel:
 
 
 def _parse_snapshot_side(value: JsonValue | None, side: str) -> dict[Decimal, Decimal]:
-    if not isinstance(value, list) or not value:
-        raise L2ReconstructionError(f"snapshot {side} must be a non-empty array")
+    if not isinstance(value, list):
+        raise L2ReconstructionError(f"snapshot {side} must be an array")
     result: dict[Decimal, Decimal] = {}
     for raw_level in value:
         level = _parse_level(raw_level, allow_zero=False)
@@ -161,51 +147,125 @@ def _parse_updates(payload: Mapping[str, JsonValue]) -> tuple[tuple[str, BookLev
     return tuple(result)
 
 
-def _sequence_matches(previous: object, current: object, declared_previous: object) -> bool:
-    if previous is None or current is None:
-        return True
-    if declared_previous is not None:
-        return declared_previous == previous
+def _follows(previous: int | str | None, event: CausalEvent) -> bool | None:
+    """Tell whether a delta directly follows ``previous``; ``None`` means it cannot be proven."""
+
+    current = normalize_sequence(event.source_sequence)
+    declared = normalize_sequence(event.previous_source_sequence)
+    if previous is None:
+        return None
+    if declared is not None and declared != previous:
+        return False
+    if current is None:
+        return None
     if isinstance(previous, int) and isinstance(current, int):
-        return current == previous + 1
-    return current != previous
+        return current > previous if declared is not None else current == previous + 1
+    if current == previous:
+        return False
+    return True if declared is not None else None
 
 
 class OrderBookReconstructor:
-    """Stateful strict L2 reconstruction for one canonical stream."""
+    """Stateful strict L2 reconstruction for one canonical stream.
+
+    ``sequence_verified`` means that every delta since the snapshot was proven to follow its
+    predecessor. One unproven delta makes it false until the next complete valid snapshot.
+
+    A numbered snapshot below the highest applied sequence is outdated, also after a gap. Only an
+    event with ``reset_required`` and without ``gap_before`` lifts that floor: it declares that the
+    source starts its numbering over. A gap declares only that events are missing.
+    """
 
     def __init__(self) -> None:
         self._bids: dict[Decimal, Decimal] = {}
         self._asks: dict[Decimal, Decimal] = {}
         self._available = False
-        self._reset_required = True
         self._last_order: tuple[object, ...] | None = None
         self._last_sequence: int | str | None = None
+        self._sequence_verified = False
+        self._highest_applied_sequence: int | None = None
         self._stream_identity: tuple[str, ...] | None = None
         self._last_source_time_ns: int | None = None
+        self._last_delta: CausalEvent | None = None
+
+    def _invalidate(self) -> None:
+        self._bids = {}
+        self._asks = {}
+        self._available = False
+        self._last_sequence = None
+        self._sequence_verified = False
+        self._last_source_time_ns = None
+        self._last_delta = None
+
+    def _is_late(self, event: CausalEvent) -> bool:
+        """Tell whether an observed event is older than the book by exchange time."""
+
+        return (
+            event.provenance.time_basis is TimeBasis.OBSERVED_TIME
+            and self._last_source_time_ns is not None
+            and event.exchange_event_time_ns < self._last_source_time_ns
+        )
+
+    def _repeats_last_delta(self, event: CausalEvent) -> bool:
+        """Tell whether a delta is the last applied one, delivered again.
+
+        Quantities are absolute, so applying it twice cannot change the book, and the next delta
+        still has to follow the same sequence.
+        """
+
+        last = self._last_delta
+        return (
+            last is not None
+            and self._last_sequence is not None
+            and normalize_sequence(event.source_sequence) == self._last_sequence
+            and normalize_sequence(event.previous_source_sequence)
+            == normalize_sequence(last.previous_source_sequence)
+            and event.payload == last.payload
+        )
 
     def _unavailable(self, event: CausalEvent, reason: str) -> BookObservation:
-        self._bids.clear()
-        self._asks.clear()
-        self._available = False
-        self._reset_required = True
-        self._last_sequence = event.source_sequence
+        self._invalidate()
         return BookObservation(
             event_id=event.event_id,
             event_time_ns=event.exchange_event_time_ns,
             knowledge_time_ns=event.knowledge_time_ns,
-            age_ms=event.channel_age_ms if self._available else None,
+            age_ms=None,
             available=False,
             ready=False,
             reset_required=True,
             reason=reason,
             source_sequence=event.source_sequence,
-            sequence_verified=event.source_sequence is not None,
+            sequence_verified=False,
             bids=None,
             asks=None,
         )
 
-    def _current(self, event: CausalEvent, *, verified: bool, reason: str) -> BookObservation:
+    def _apply(
+        self,
+        event: CausalEvent,
+        bids: dict[Decimal, Decimal],
+        asks: dict[Decimal, Decimal],
+        *,
+        verified: bool,
+        reason: str,
+    ) -> BookObservation:
+        invalid = self._valid_shape(bids, asks)
+        if invalid is not None:
+            return self._unavailable(event, invalid)
+        self._bids = bids
+        self._asks = asks
+        self._available = True
+        self._last_sequence = normalize_sequence(event.source_sequence)
+        self._sequence_verified = verified
+        if isinstance(self._last_sequence, int):
+            self._highest_applied_sequence = self._last_sequence
+        self._last_source_time_ns = max(
+            event.exchange_event_time_ns, self._last_source_time_ns or 0
+        )
+        self._last_delta = event if event.channel is Channel.BOOK_DELTA else None
+        return self._current(event, reason=reason)
+
+    def _current(self, event: CausalEvent, *, reason: str) -> BookObservation:
         bids = tuple(
             BookLevel(price, quantity)
             for price, quantity in sorted(self._bids.items(), reverse=True)
@@ -215,13 +275,13 @@ class OrderBookReconstructor:
             event_id=event.event_id,
             event_time_ns=event.exchange_event_time_ns,
             knowledge_time_ns=event.knowledge_time_ns,
-            age_ms=event.channel_age_ms if self._available else None,
+            age_ms=event.channel_age_ms,
             available=True,
             ready=True,
             reset_required=False,
             reason=reason,
             source_sequence=event.source_sequence,
-            sequence_verified=verified,
+            sequence_verified=self._sequence_verified,
             bids=bids,
             asks=asks,
         )
@@ -241,85 +301,99 @@ class OrderBookReconstructor:
         return None
 
     def observe(self, event: CausalEvent) -> BookObservation:
-        """Apply one already ordered canonical snapshot or delta."""
+        """Apply one already ordered canonical snapshot or delta.
 
-        if event.channel not in {Channel.BOOK_SNAPSHOT, Channel.BOOK_DELTA}:
+        An event of another channel or stream raises and leaves the book as it was. An
+        out-of-order or malformed event of this stream raises after invalidating the book.
+        """
+
+        if event.channel not in ORDER_BOOK_CHANNELS:
             raise L2ReconstructionError("order-book reconstructor accepts L2 events only")
         identity = _book_stream_key(event)
         if self._stream_identity is not None and identity != self._stream_identity:
             raise L2ReconstructionError("incremental book cannot mix canonical streams")
-        if (
-            event.provenance.time_basis is TimeBasis.OBSERVED_TIME
-            and event.channel_available
-            and self._last_source_time_ns is not None
-            and event.exchange_event_time_ns < self._last_source_time_ns
-        ):
-            raise L2ReconstructionError("late L2 source event cannot revise accepted state")
-        order = _book_order_key(event)
+        order = causal_order_key(event)
         if self._last_order is not None and order <= self._last_order:
+            self._invalidate()
             raise L2ReconstructionError("L2 events must be observed in strict causal order")
         self._stream_identity = identity
         self._last_order = order
-        if event.channel_available:
-            self._last_source_time_ns = event.exchange_event_time_ns
 
+        if event.reset_required and not event.gap_before:
+            self._highest_applied_sequence = None
         if event.gap_before or event.reset_required or not event.channel_available:
             return self._unavailable(event, "explicit_gap_or_unavailable")
-        if not event.channel_ready:
+        if not event.channel_ready or event.payload is None:
             return self._unavailable(event, "available_not_ready_requires_snapshot")
-        if event.payload is None:
-            raise L2ReconstructionError("available L2 event requires payload")
+        if event.rejected_by_quality:
+            return self._unavailable(event, "rejected_by_quality")
+        try:
+            if event.channel is Channel.BOOK_SNAPSHOT:
+                return self._observe_snapshot(event, event.payload)
+            return self._observe_delta(event, event.payload)
+        except L2ReconstructionError:
+            self._invalidate()
+            raise
 
-        if event.channel is Channel.BOOK_SNAPSHOT:
-            if event.quality.snapshot_complete is not True or not event.channel_ready:
-                return self._unavailable(event, "incomplete_snapshot")
-            bids = _parse_snapshot_side(event.payload.get("bids"), "bids")
-            asks = _parse_snapshot_side(event.payload.get("asks"), "asks")
-            invalid = self._valid_shape(bids, asks)
-            if invalid is not None:
-                return self._unavailable(event, invalid)
-            self._bids = bids
-            self._asks = asks
-            self._available = True
-            self._reset_required = False
-            self._last_sequence = event.source_sequence
-            return self._current(
-                event,
-                verified=event.source_sequence is not None,
-                reason="snapshot",
-            )
-
-        if not self._available or self._reset_required:
-            return self._unavailable(event, "missing_snapshot")
-        if not _sequence_matches(
-            self._last_sequence,
-            event.source_sequence,
-            event.previous_source_sequence,
+    def _observe_snapshot(
+        self, event: CausalEvent, payload: Mapping[str, JsonValue]
+    ) -> BookObservation:
+        if event.quality.snapshot_complete is not True:
+            return self._unavailable(event, "incomplete_snapshot")
+        sequence = normalize_sequence(event.source_sequence)
+        if (
+            isinstance(sequence, int)
+            and self._highest_applied_sequence is not None
+            and sequence < self._highest_applied_sequence
         ):
-            return self._unavailable(event, "sequence_gap")
+            return self._unavailable(event, "outdated_snapshot")
+        numbered = isinstance(sequence, int) and isinstance(self._last_sequence, int)
+        if not numbered and self._is_late(event):
+            return self._unavailable(event, "late_source_event")
+        return self._apply(
+            event,
+            _parse_snapshot_side(payload.get("bids"), "bids"),
+            _parse_snapshot_side(payload.get("asks"), "asks"),
+            verified=sequence is not None,
+            reason="snapshot",
+        )
 
-        next_bids = self._bids.copy()
-        next_asks = self._asks.copy()
-        for side, level in _parse_updates(event.payload):
-            levels = next_bids if side == "bid" else next_asks
+    def _observe_delta(
+        self, event: CausalEvent, payload: Mapping[str, JsonValue]
+    ) -> BookObservation:
+        if not self._available:
+            return self._unavailable(event, "missing_snapshot")
+        if self._repeats_last_delta(event):
+            return self._current(event, reason="duplicate_delta")
+        follows = _follows(self._last_sequence, event)
+        if follows is False:
+            return self._unavailable(event, "sequence_gap")
+        # The sequence is the exchange's own order. Exchange times come from the service that sent
+        # each message, so they decide only where no sequence does.
+        if follows is None and self._is_late(event):
+            return self._unavailable(event, "late_source_event")
+        bids = self._bids.copy()
+        asks = self._asks.copy()
+        for side, level in _parse_updates(payload):
+            levels = bids if side == "bid" else asks
             if level.quantity == 0:
                 levels.pop(level.price, None)
             else:
                 levels[level.price] = level.quantity
-        invalid = self._valid_shape(next_bids, next_asks)
-        if invalid is not None:
-            return self._unavailable(event, invalid)
-        self._bids = next_bids
-        self._asks = next_asks
-        verified = self._last_sequence is not None and event.source_sequence is not None
-        self._last_sequence = event.source_sequence
-        return self._current(event, verified=verified, reason="delta")
+        return self._apply(
+            event,
+            bids,
+            asks,
+            verified=self._sequence_verified and follows is True,
+            reason="delta",
+        )
 
 
 def reconstruct_l2(events: Iterable[CausalEvent]) -> tuple[BookObservation, ...]:
     """Sort a finite historical stream and replay it through the strict book."""
 
     rows = list(events)
+    require_one_time_unit((event.knowledge_time_ns for event in rows), "L2 stream")
     identities = {_book_stream_key(event) for event in rows}
     if len(identities) > 1:
         raise L2ReconstructionError("one L2 reconstruction cannot mix canonical streams")
@@ -329,29 +403,39 @@ def reconstruct_l2(events: Iterable[CausalEvent]) -> tuple[BookObservation, ...]
         raise L2ReconstructionError("duplicate event_id in L2 stream")
     if len(source_orders) != len(set(source_orders)):
         raise L2ReconstructionError("duplicate source_order in L2 stream")
-    ordered = sorted(rows, key=_book_order_key)
+    ordered = sorted(rows, key=causal_order_key)
     reconstructor = OrderBookReconstructor()
     return tuple(reconstructor.observe(event) for event in ordered)
 
 
 def fixed_band_summary(observation: BookObservation, *, band_bps: int) -> BandSummary:
-    """Return exact side-best-relative depth within an inclusive bps band."""
+    """Return side-best-relative depth within an inclusive bps band.
+
+    Sums and products are exact up to 64 significant digits.
+    """
 
     if band_bps <= 0:
         raise ValueError("band_bps must be positive")
     if not observation.ready or observation.bids is None or observation.asks is None:
         raise L2ReconstructionError("band summary requires a ready order book")
-    best_bid = observation.bids[0].price
-    best_ask = observation.asks[0].price
+    with localcontext(_BAND_CONTEXT):
+        return _band_summary(observation.bids, observation.asks, band_bps)
+
+
+def _band_summary(
+    bids: tuple[BookLevel, ...], asks: tuple[BookLevel, ...], band_bps: int
+) -> BandSummary:
+    best_bid = bids[0].price
+    best_ask = asks[0].price
     denominator = best_bid + best_ask
     bid_levels = tuple(
         level
-        for level in observation.bids
+        for level in bids
         if Decimal(20_000) * (best_bid - level.price) <= Decimal(band_bps) * denominator
     )
     ask_levels = tuple(
         level
-        for level in observation.asks
+        for level in asks
         if Decimal(20_000) * (level.price - best_ask) <= Decimal(band_bps) * denominator
     )
     bid_quantity = sum((level.quantity for level in bid_levels), Decimal(0))

@@ -45,14 +45,14 @@ def test_raw_to_one_shot_opening_to_evidence_chain(tmp_path: Path) -> None:
         (
             Allocation(
                 "fit",
-                "2026-01-01T00:00:00Z",
-                "2026-02-01T00:00:00Z",
+                "2025-01-01T00:00:00Z",
+                "2025-02-01T00:00:00Z",
                 AccessMode.DEVELOPMENT,
             ),
             Allocation(
                 "official",
-                "2026-02-01T00:00:00Z",
-                "2026-03-01T00:00:00Z",
+                "2025-02-01T00:00:00Z",
+                "2025-03-01T00:00:00Z",
                 AccessMode.SEALED,
             ),
         ),
@@ -67,20 +67,9 @@ def test_raw_to_one_shot_opening_to_evidence_chain(tmp_path: Path) -> None:
             sealed,
             "official",
             ResourceKind.EVALUATOR,
-            openings_root=tmp_path / "openings",
         )
-    marker = open_official(
-        sealed,
-        "official",
-        openings_root=tmp_path / "openings",
-        opened_at_utc="2026-03-01T00:00:00Z",
-    )
-    authorize_access(
-        sealed,
-        "official",
-        ResourceKind.EVALUATOR,
-        openings_root=tmp_path / "openings",
-    )
+    marker = open_official(sealed, "official")
+    authorize_access(sealed, "official", ResourceKind.EVALUATOR)
 
     metrics = tmp_path / "outputs" / "metrics.json"
     metrics.parent.mkdir(parents=True)
@@ -90,17 +79,13 @@ def test_raw_to_one_shot_opening_to_evidence_chain(tmp_path: Path) -> None:
         sealed,
         run_id="official-run",
         requested_status=RunStatus.PASS,
+        evaluated_roles=["official"],
         output_files=[metrics],
-        evidence_files=[marker, marker.with_name(f"{marker.name}.sha256")],
+        evidence_files=[marker],
     )
     evidence_path = tmp_path / "evidence" / "official-run.json"
     seal_evidence_bundle(bundle, evidence_path)
     assert load_evidence_bundle(tmp_path, evidence_path, sealed).status is RunStatus.PASS
 
     with pytest.raises(ProtocolError, match="already exists"):
-        open_official(
-            sealed,
-            "official",
-            openings_root=tmp_path / "openings",
-            opened_at_utc="2026-03-01T00:00:01Z",
-        )
+        open_official(sealed, "official")

@@ -11,20 +11,27 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
+import stat
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib import metadata
 from pathlib import Path, PurePosixPath
 from typing import TypeAlias
 
 from neot.data.path_safety import portable_relative_key
+from neot.storage.atomic import fingerprint_file, publish_file
 
 JsonScalar: TypeAlias = bool | int | float | str | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 
 MANIFEST_SCHEMA = "neot/file-manifest/v1"
+PYTHON_KEY = "python"
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
+_MOUNT_POINT_TAG = 0xA0000003  # stat.IO_REPARSE_TAG_MOUNT_POINT exists only on Windows
 
 
 class ProvenanceError(ValueError):
@@ -66,13 +73,16 @@ def canonical_json_bytes(value: object) -> bytes:
     """Encode a JSON value with one deterministic, fail-closed representation."""
 
     validated = _validated_json(value)
-    return json.dumps(
-        validated,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    try:
+        return json.dumps(
+            validated,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except ValueError as exc:
+        raise ProvenanceError(f"value has no canonical UTF-8 JSON form: {exc}") from exc
 
 
 def sha256_bytes(payload: bytes) -> str:
@@ -83,24 +93,42 @@ def canonical_digest(value: object) -> str:
     return sha256_bytes(canonical_json_bytes(value))
 
 
+def _fingerprint(path: Path) -> tuple[int, str]:
+    try:
+        return fingerprint_file(path)
+    except OSError as exc:
+        raise ProvenanceError(f"cannot read file: {path.name}") from exc
+
+
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    """Hash a file and report an unreadable one as ProvenanceError."""
+
+    return _fingerprint(path)[1]
+
+
+def _is_link(path: Path) -> bool:
+    """Recognize symbolic links and Windows directory junctions."""
+
+    info = os.lstat(path)
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _MOUNT_POINT_TAG
 
 
 def _canonical_relative_path(root: Path, path: Path) -> tuple[Path, str]:
-    root_resolved = root.resolve(strict=True)
-    candidate = path if path.is_absolute() else root_resolved / path
-    resolved = candidate.resolve(strict=True)
+    try:
+        root_resolved = root.resolve(strict=True)
+        candidate = path if path.is_absolute() else root_resolved / path
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ProvenanceError(f"provenance file is missing or unreadable: {path}") from exc
     try:
         relative = resolved.relative_to(root_resolved)
     except ValueError as exc:
         raise ProvenanceError(f"file is outside provenance root: {path}") from exc
-    if candidate.is_symlink() or resolved.is_symlink():
-        raise ProvenanceError(f"symbolic links are not valid provenance inputs: {path}")
+    for part in (candidate, *candidate.parents):
+        if part == root_resolved or part.resolve() == root_resolved:
+            break
+        if _is_link(part):
+            raise ProvenanceError(f"symbolic links are not valid provenance inputs: {path}")
     if not resolved.is_file():
         raise ProvenanceError(f"provenance path is not a file: {path}")
     posix = relative.as_posix()
@@ -209,9 +237,8 @@ def build_file_manifest(
             if relative in seen:
                 raise ProvenanceError(f"file assigned more than once: {relative}")
             seen.add(relative)
-            records.append(
-                FileRecord(relative, role, sha256_file(resolved), resolved.stat().st_size)
-            )
+            size, digest = _fingerprint(resolved)
+            records.append(FileRecord(relative, role, digest, size))
     records.sort(key=lambda item: (item.role.value, item.path))
     return FileManifest(tuple(records))
 
@@ -223,36 +250,125 @@ def verify_file_manifest(root: Path, manifest: FileManifest) -> None:
         resolved, relative = _canonical_relative_path(root, Path(record.path))
         if relative != record.path:
             raise ProvenanceError(f"manifest path canonicalization changed: {record.path}")
-        size = resolved.stat().st_size
+        size, digest = _fingerprint(resolved)
         if size != record.size_bytes:
             raise ProvenanceError(f"size mismatch for {record.path}")
-        if sha256_file(resolved) != record.sha256:
+        if digest != record.sha256:
             raise ProvenanceError(f"sha256 mismatch for {record.path}")
 
 
-def create_immutable_file(path: Path, payload: bytes) -> None:
-    """Create and fsync *path* exactly once; never replace an existing file."""
+def verify_exact_directories(
+    root: Path, manifest: FileManifest, directories: Iterable[str]
+) -> None:
+    """Fail closed if a directory holds a link or a file that the manifest does not list.
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ``__pycache__`` directories are skipped because running the code creates them.
+    """
+
+    listed = {entry.path for entry in manifest.entries}
+    resolved_root = root.resolve()
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for directory in directories:
+        top = resolved_root / directory
+        if top.resolve() != top:
+            raise ProvenanceError(f"exact directory is reached through a link: {directory}")
+        try:
+            for current, names, files in os.walk(top, onerror=fail):
+                names[:] = [name for name in names if name != "__pycache__"]
+                for name in (*names, *files):
+                    path = Path(current, name)
+                    relative = path.relative_to(resolved_root).as_posix()
+                    if _is_link(path):
+                        raise ProvenanceError(f"link in exact directory: {relative}")
+                    if name in files and relative not in listed:
+                        raise ProvenanceError(f"unlisted file in exact directory: {relative}")
+        except OSError as exc:
+            raise ProvenanceError(f"cannot list exact directory: {directory}") from exc
+
+
+def capture_environment(distributions: Iterable[str] = ()) -> dict[str, str]:
+    """Record the running Python and the installed versions of the named distributions."""
+
+    result = {PYTHON_KEY: f"{platform.python_implementation()} {platform.python_version()}"}
+    for name in distributions:
+        try:
+            result[name] = metadata.version(name)
+        except (metadata.PackageNotFoundError, ValueError) as exc:
+            raise ProvenanceError(f"distribution is not installed: {name!r}") from exc
+    return result
+
+
+def create_immutable_file(path: Path, payload: bytes) -> None:
+    """Create and fsync *path* exactly once; it appears complete or not at all."""
+
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with temporary.open("xb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            publish_file(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
     except FileExistsError as exc:
-        raise ImmutableWriteError(f"immutable artifact already exists: {path}") from exc
+        raise ImmutableWriteError(f"immutable artifact already exists: {path.name}") from exc
+    except OSError as exc:
+        # strerror names no path, so the message is safe to keep in evidence.
+        raise ImmutableWriteError(
+            f"cannot create immutable artifact: {path.name}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+
+
+def seal_immutable_pair(path: Path, payload: bytes, sidecar: Path) -> str:
+    """Create *path*, then the SHA256 *sidecar* that commits it, and return the digest.
+
+    A crash between the two leaves *path* without a sidecar. Such a file is never trusted, and
+    sealing identical bytes again completes it; different bytes are refused.
+    """
+
+    digest = sha256_bytes(payload)
+    if sidecar.exists():
+        raise ImmutableWriteError(f"immutable artifact already exists: {path.name}")
+    if not path.exists():
+        create_immutable_file(path, payload)
+    elif sha256_file(path) != digest:
+        raise ImmutableWriteError(
+            f"immutable artifact already exists with different content: {path.name}"
+        )
+    create_immutable_file(sidecar, f"{digest}\n".encode("ascii"))
+    return digest
+
+
+def read_sealed_json(path: Path, sidecar: Path) -> tuple[object, str]:
+    """Return a sealed canonical JSON value and its digest, or fail closed."""
+
+    expected = read_sha256_sidecar(sidecar)
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise ProvenanceError(f"cannot read sealed file: {path.name}") from exc
+    digest = sha256_bytes(payload)
+    if digest != expected:
+        raise ProvenanceError(f"{path.name} was mutated: its hash does not match the sidecar")
+    try:
+        value: object = json.loads(payload)
+    except ValueError as exc:
+        raise ProvenanceError(f"{path.name} is not valid UTF-8 JSON") from exc
+    if canonical_json_bytes(value) != payload:
+        raise ProvenanceError(f"{path.name} is not canonical JSON")
+    return value, digest
 
 
 def read_sha256_sidecar(path: Path) -> str:
     try:
         value = path.read_text(encoding="ascii").strip()
     except (OSError, UnicodeError) as exc:
-        raise ProvenanceError(f"cannot read SHA256 sidecar: {path}") from exc
+        raise ProvenanceError(f"cannot read SHA256 sidecar: {path.name}") from exc
     if not _SHA256.fullmatch(value):
-        raise ProvenanceError(f"invalid SHA256 sidecar: {path}")
+        raise ProvenanceError(f"invalid SHA256 sidecar: {path.name}")
     return value

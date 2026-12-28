@@ -11,6 +11,7 @@ from neot.simulation.replay import (
     ReplayContractError,
     ReplayEngine,
     ReplayPolicy,
+    RiskDecision,
     Side,
     Signal,
     SignalAction,
@@ -225,10 +226,17 @@ def test_08_duplicate_canonical_event_is_rejected() -> None:
         default_engine().run([rows[0], rows[0]], [], utc_day_ids=[0])
 
 
+class AllInRisk:
+    """Custom sizing that forgets the entry fee."""
+
+    def size(self, signal: Signal, equity_usd: float) -> RiskDecision:
+        return RiskDecision(equity_usd, 10.0, 10.0 * equity_usd, 0.005)
+
+
 def test_09_risk_rejects_margin_plus_fee_above_equity() -> None:
     replay = ReplayEngine(
         execution=ExecutionPolicy(entry_fee_rate=0.10, exit_fee_rate=0.0),
-        risk=FixedFractionRisk(margin_fraction=1.0, leverage=10.0),
+        risk=AllInRisk(),
         replay=ReplayPolicy(starting_equity_usd=250.0),
     )
     result = replay.run(quote_and_mark(0, 0), [signal("s")], utc_day_ids=[0])

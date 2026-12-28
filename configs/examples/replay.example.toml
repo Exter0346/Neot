@@ -1,3 +1,5 @@
+# Illustrative configuration layout only: the package does not load this file itself.
+
 [execution]
 entry_fee_rate = 0.0005
 exit_fee_rate = 0.0005

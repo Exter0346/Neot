@@ -1,1 +1,1 @@
-{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","X":"FILLED","q":"1.5","p":"99.0","ap":"98.8","T":999}}}
+{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","f":"IOC","q":"1.5","p":"99.0","ap":"98.8","X":"FILLED","l":"0.5","z":"1.5","T":999,"ps":"BTCUSDT","st":1}}}

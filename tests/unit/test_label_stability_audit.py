@@ -29,8 +29,8 @@ BASE_POLICY = ExecutionPolicy(
     exit_fee_rate=0.0005,
     liquidation_fee_rate=0.0005,
     slippage_bps=2.0,
-    max_quote_age_ns=2 * SECOND,
-    max_mark_age_ns=2 * SECOND,
+    max_quote_age_ns=5 * SECOND,
+    max_mark_age_ns=5 * SECOND,
 )
 
 

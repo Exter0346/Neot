@@ -56,11 +56,13 @@ class PerturbationResult:
 
 @dataclass(frozen=True, slots=True)
 class LabelStabilityAudit:
+    """Flip rates are ``None`` when no perturbation was tested."""
+
     baseline: ExecutableLabels
     variants: tuple[ExecutableLabels, ...]
     comparisons: tuple[PerturbationResult, ...]
-    terminal_flip_rate: float
-    first_passage_flip_rate: float
+    terminal_flip_rate: float | None
+    first_passage_flip_rate: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,10 +178,10 @@ def audit_label_stability(
         variants=tuple(variants),
         comparisons=tuple(comparisons),
         terminal_flip_rate=(
-            sum(item.terminal_side_changed for item in comparisons) / count if count else 0.0
+            sum(item.terminal_side_changed for item in comparisons) / count if count else None
         ),
         first_passage_flip_rate=(
-            sum(item.first_passage_changed for item in comparisons) / count if count else 0.0
+            sum(item.first_passage_changed for item in comparisons) / count if count else None
         ),
     )
 
@@ -192,6 +194,11 @@ def audit_temporal_domain_shift(
 
     if not reference or not candidate:
         raise LabelContractError("domain-shift audit requires two non-empty populations")
+    if len({_label_definition(item.labels) for item in (*reference, *candidate)}) != 1:
+        raise LabelContractError(
+            "domain-shift audit requires one label definition: "
+            "horizon, delay, notional, costs, and thresholds must match"
+        )
     reference_values = [_best_utility(item.labels) for item in reference]
     candidate_values = [_best_utility(item.labels) for item in candidate]
     reference_mix = _side_mix(item.labels.terminal.side for item in reference)
@@ -233,6 +240,11 @@ def summarize_label_instability(
         utility_delta = 0.0
         same_path = True
         for left, right in zip(baseline, rows, strict=True):
+            if (
+                left.outcome_key.instrument != right.outcome_key.instrument
+                or left.outcome_key.decision_time_ns != right.outcome_key.decision_time_ns
+            ):
+                raise LabelContractError("paired labels must share instrument and decision time")
             side_flips += left.terminal.side is not right.terminal.side
             passage_flips += left.first_passage.outcome is not right.first_passage.outcome
             utility_delta = max(
@@ -255,6 +267,21 @@ def summarize_label_instability(
             ),
         )
     return result
+
+
+def _label_definition(labels: ExecutableLabels) -> tuple[float, ...]:
+    key = labels.outcome_key
+    return (
+        key.entry_time_ns - key.decision_time_ns,
+        key.terminal_time_ns - key.entry_time_ns,
+        key.notional_usd,
+        key.entry_fee_rate,
+        key.exit_fee_rate,
+        key.slippage_bps,
+        key.barrier_bps,
+        key.terminal_min_utility_bps,
+        key.tie_tolerance_bps,
+    )
 
 
 def _best_utility(labels: ExecutableLabels) -> float:

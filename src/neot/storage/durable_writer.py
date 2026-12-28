@@ -16,11 +16,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from neot.storage.atomic import (
+    StorageError,
+    StorageReplaceError,
+    fsync_directory,
+    replace_file,
+)
 from neot.storage.raw_archive import ArchiveHealth, RawArchive, RawArchiveConfig
-
-
-class StorageError(RuntimeError):
-    """Base error for durable-storage failures."""
 
 
 class StorageClosedError(StorageError):
@@ -35,6 +37,10 @@ class StorageBackpressureError(StorageError):
     """Raised when a critical record cannot enter the bounded queue."""
 
 
+class StorageRecordError(StorageError):
+    """Raised when a critical record cannot be represented as strict JSON."""
+
+
 class StorageIntegrityError(StorageError):
     """Raised when durable state conflicts with an already committed identity."""
 
@@ -45,9 +51,13 @@ class Clock(Protocol):
     def monotonic(self) -> float: ...
 
 
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
 class SystemClock:
     def utcnow(self) -> dt.datetime:
-        return dt.datetime.now(dt.UTC)
+        return utc_now()
 
     def monotonic(self) -> float:
         return time.monotonic()
@@ -110,7 +120,11 @@ def _strict_json_text(value: object, *, pretty: bool = False) -> tuple[str, int]
 
 
 def atomic_write_json(path: Path, payload: object, *, pretty: bool = False) -> int:
-    """Write strict JSON through a unique temporary file and atomic replace."""
+    """Write strict JSON through a unique temporary file and atomic replace.
+
+    A reader that keeps *path* open on Windows delays the replace for about 1.5 seconds at most;
+    then ``StorageReplaceError`` is raised and the previous content stays in place.
+    """
 
     text, sanitized = _strict_json_text(payload, pretty=pretty)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,49 +134,70 @@ def atomic_write_json(path: Path, payload: object, *, pretty: bool = False) -> i
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
     return sanitized
 
 
+# Only "trades" has a fixed record shape: its records also go to the ledger and need every field in
+# TradeLedger.REQUIRED_FIELDS. The other names are conventions.
 DEFAULT_CHANNELS = (
     "events",
     "decisions",
     "orders",
     "fills",
     "trades",
-    "bank_resets",
     "market_raw",
-    "psychology",
     "health",
-    "agent_trace",
-    "neot_plan",
 )
 
-_SECRET_FIELD_NAMES = frozenset(
+# Written without separators: "apikey" stands for api_key, apiKey, API-KEY, and apikey.
+_CREDENTIAL_NAMES = frozenset(
     {
-        "access_token",
-        "api_key",
-        "api_secret",
-        "authorization",
-        "password",
-        "private_key",
-        "refresh_token",
-        "secret",
-        "token",
+        *("accesskey", "apikey", "listenkey", "privatekey", "privkey", "secretkey"),
+        *("apisecret", "credential", "mnemonic", "secret", "seedphrase"),
+        *("passphrase", "passwd", "password", "pwd"),
+        *("authorization", "bearer", "cookie", "jwt", "signature"),
+        *("accesstoken", "apitoken", "authtoken", "bearertoken", "bottoken", "idtoken"),
+        *("oauthtoken", "refreshtoken", "securitytoken", "sessiontoken"),
     }
 )
+_NAME_VERSION = re.compile(r"[\W_]*[vV]?[0-9]+$")
+_NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+
+def _is_credential_name(name: str) -> bool:
+    """Return whether a key name ends with a credential name.
+
+    The name is split into words at punctuation and at capital letters. A trailing number or
+    version and a plural ``s`` are ignored. The last words, joined, must equal one of
+    ``_CREDENTIAL_NAMES``, so ``apiKey``, ``X-MBX-APIKEY`` and ``binance_api_key_2`` match, while
+    ``secretariat`` and ``signature_valid`` do not. A bare ``token`` matches only as the whole
+    name, because ``quote_token`` and ``next_page_token`` are ordinary data.
+    """
+
+    words = [word.lower() for word in _NAME_WORD.findall(_NAME_VERSION.sub("", name))]
+    if "".join(words) in {"token", "tokens"}:
+        return True
+    endings = ("".join(words[index:]) for index in range(len(words)))
+    return any(
+        ending in _CREDENTIAL_NAMES or ending.removesuffix("s") in _CREDENTIAL_NAMES
+        for ending in endings
+    )
 
 
 def _find_secret_field(value: object, prefix: str = "") -> str | None:
-    """Return the first explicit credential field in a nested mapping."""
+    """Return the first credential-like key in nested mappings and sequences.
+
+    This is a best-effort check of key names: a credential stored under another name, or inside
+    a string value, is not detected.
+    """
 
     if isinstance(value, Mapping):
         for key, item in value.items():
-            normalized = str(key).strip().lower().replace("-", "_")
             path = f"{prefix}.{key}" if prefix else str(key)
-            if normalized in _SECRET_FIELD_NAMES:
+            if _is_credential_name(str(key)):
                 return path
             nested = _find_secret_field(item, path)
             if nested is not None:
@@ -176,6 +211,8 @@ def _find_secret_field(value: object, prefix: str = "") -> str | None:
 
 
 def _reject_secret_fields(value: object) -> None:
+    """Refuse the whole value; removing the field instead would hide the leak at its source."""
+
     secret_path = _find_secret_field(value)
     if secret_path is not None:
         raise StorageIntegrityError(f"credential-like field is not persistable: {secret_path}")
@@ -274,9 +311,17 @@ class TradeLedger:
 
 
 class DurableWriter:
-    """Bounded single-writer journal with atomic metadata and a trade ledger."""
+    """Bounded single-writer journal with atomic metadata and a trade ledger.
+
+    ``emit`` returns True once a record is accepted. ``written`` counts a record only after the
+    archive was synced and the ledger committed, so it trails the queue by up to one flush.
+    Every other accepted record ends up in ``dropped_records``, together with the records refused
+    because the queue was full, and a session that lost one never ends as ``completed``. When a
+    flush fails, its whole batch counts as dropped, although some of it may be on disk.
+    """
 
     _SAFE_REPORT_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.json$")
+    _IDENTITY_FIELDS = ("schema", "created_utc", "session_name")
 
     def __init__(
         self,
@@ -293,8 +338,16 @@ class DurableWriter:
         self.thread = threading.Thread(target=self._run, name="neot-durable-writer", daemon=True)
         self.archive = RawArchive(session_dir / "logs", config.channels, config.archive)
         self._state_lock = threading.Lock()
+        self._producers_idle = threading.Condition(self._state_lock)
         self._file_lock = threading.Lock()
+        self._close_lock = threading.RLock()
+        self._manifest: dict[str, object] = {}
         self._fatal: str | None = None
+        self._accepted = 0
+        self._refused = 0
+        self._active_producers = 0
+        self._writer_done = False
+        self._closing = False
         self._closed = False
         self._final_status: str | None = None
         self._last_record_error: str | None = None
@@ -303,7 +356,8 @@ class DurableWriter:
         self._last_write_utc: str | None = None
         self.written = 0
         self.bytes_written = 0
-        self.dropped_records = 0
+        # Records appended since the last flush, their size, and the time of the last one.
+        self._unconfirmed: tuple[int, int, str | None] = (0, 0, None)
         self.sanitized_nonfinite = 0
         self.rejected_records = 0
 
@@ -324,10 +378,11 @@ class DurableWriter:
         session = cls._allocate_session(root, chosen_clock, session_name)
         for name in ("logs", "checkpoints", "reports", "tmp"):
             (session / name).mkdir()
+        fsync_directory(root)
         sanitized = atomic_write_json(
             session / "config.json", dict(application_config), pretty=True
         )
-        manifest = {
+        manifest: dict[str, object] = {
             "schema": "neot_durable_session/v1",
             "created_utc": utc_now_iso(chosen_clock),
             "status": "starting",
@@ -338,6 +393,7 @@ class DurableWriter:
         atomic_write_json(session / "manifest.json", manifest, pretty=True)
         TradeLedger.initialize(session / "ledger.sqlite3")
         writer = cls(session, config=chosen_config, clock=chosen_clock)
+        writer._manifest = manifest
         writer.sanitized_nonfinite = sanitized
         writer.thread.start()
         return writer
@@ -361,12 +417,25 @@ class DurableWriter:
                 continue
         raise StorageError("could not allocate a unique session directory")
 
+    def _require_open_locked(self) -> None:
+        if self._closing:
+            raise StorageClosedError("storage is closed")
+        if self._fatal is not None:
+            raise StorageFailure(self._fatal)
+
     def _ensure_open(self) -> None:
         with self._state_lock:
-            if self._closed:
-                raise StorageClosedError("storage is closed")
-            if self._fatal is not None:
-                raise StorageFailure(self._fatal)
+            self._require_open_locked()
+
+    def _lost_locked(self) -> int:
+        """Count accepted records that a finished writer did not confirm as durable."""
+
+        return self._accepted - self.written if self._writer_done else 0
+
+    @property
+    def dropped_records(self) -> int:
+        with self._state_lock:
+            return self._refused + self._lost_locked()
 
     def _record_rejection(self, error: Exception) -> None:
         with self._state_lock:
@@ -385,6 +454,14 @@ class DurableWriter:
         *,
         critical: bool = False,
     ) -> bool:
+        """Queue one record and return whether it was accepted.
+
+        A record that is not valid JSON or does not fit the queue returns False, or raises when
+        it is critical. A record with a credential-like key at any depth is never stored and
+        always raises StorageIntegrityError, critical or not; the writer keeps running. Every
+        call raises once shutdown has started or the writer has failed.
+        """
+
         self._ensure_open()
         if channel not in self.config.channels:
             raise ValueError(f"unknown log channel {channel!r}")
@@ -402,12 +479,18 @@ class DurableWriter:
                 separators=(",", ":"),
                 sort_keys=True,
             )
+            serialized.encode("utf-8")
         except (TypeError, ValueError) as error:
             self._record_rejection(error)
+            if critical:
+                raise StorageRecordError(f"critical record is not valid JSON: {error}") from error
             return False
-        with self._state_lock:
-            self.sanitized_nonfinite += sanitized
         item = _QueuedRecord(channel=channel, payload=clean, serialized=serialized)
+        with self._state_lock:
+            self._require_open_locked()
+            self.sanitized_nonfinite += sanitized
+            self._accepted += 1
+            self._active_producers += 1
         try:
             if critical:
                 self.queue.put(item, timeout=self.config.enqueue_timeout_seconds)
@@ -416,10 +499,15 @@ class DurableWriter:
             return True
         except queue.Full as error:
             with self._state_lock:
-                self.dropped_records += 1
+                self._accepted -= 1
+                self._refused += 1
             if critical:
                 raise StorageBackpressureError("critical journal queue is full") from error
             return False
+        finally:
+            with self._producers_idle:
+                self._active_producers -= 1
+                self._producers_idle.notify_all()
 
     def save_checkpoint(self, state: Mapping[str, object]) -> None:
         self._ensure_open()
@@ -431,24 +519,62 @@ class DurableWriter:
         with self._state_lock:
             self.sanitized_nonfinite += sanitized
 
-    def update_manifest(self, **changes: object) -> None:
-        _reject_secret_fields(changes)
+    def _read_manifest(self) -> tuple[dict[str, object], str | None]:
+        """Return the stored manifest, or the last one written here and what was damaged."""
+
         path = self.session_dir / "manifest.json"
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(current, dict) and all(
+                current.get(key) == self._manifest.get(key) for key in self._IDENTITY_FIELDS
+            ):
+                return current, None
+        except FileNotFoundError:
+            return dict(self._manifest), "manifest.json is missing"
+        except OSError as error:
+            raise StorageError("manifest.json cannot be read") from error
+        except ValueError:
+            pass
+        damaged = path.with_name(f"manifest.damaged-{uuid.uuid4().hex}.json")
+        replace_file(path, damaged)
+        return (
+            dict(self._manifest),
+            f"manifest.json was damaged; the damaged file is kept as {damaged.name}",
+        )
+
+    def _merge_manifest(self, changes: Mapping[str, object]) -> str | None:
+        """Write *changes* and return a description of the damage repaired on the way."""
+
+        _reject_secret_fields(changes)
+        clean, sanitized = sanitize_json_value(changes)
+        if not isinstance(clean, dict):
+            raise TypeError("manifest changes must be a JSON object")
         with self._file_lock:
-            try:
-                current = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                current = {}
-            if not isinstance(current, dict):
-                current = {}
-            clean, sanitized = sanitize_json_value(changes)
-            if not isinstance(clean, dict):
-                raise TypeError("manifest changes must be a JSON object")
+            current, damage = self._read_manifest()
             current.update(clean)
+            if damage is not None:
+                self._set_fatal(damage)
+                current.update(
+                    status="logger_failed", logger_error=self._fatal, manifest_damage=damage
+                )
             current["updated_utc"] = utc_now_iso(self.clock)
-            sanitized += atomic_write_json(path, current, pretty=True)
+            atomic_write_json(self.session_dir / "manifest.json", current, pretty=True)
+            self._manifest = current
         with self._state_lock:
             self.sanitized_nonfinite += sanitized
+        return damage
+
+    def update_manifest(self, **changes: object) -> None:
+        """Merge *changes* into the manifest.
+
+        A manifest that is missing, unreadable, or describes another session is a fatal writer
+        error. The damaged file is kept aside, the manifest is rebuilt from the last version this
+        writer stored, and the call raises.
+        """
+
+        damage = self._merge_manifest(changes)
+        if damage is not None:
+            raise StorageIntegrityError(damage)
 
     def write_json_report(self, filename: str, payload: Mapping[str, object]) -> bool:
         if not self._SAFE_REPORT_NAME.fullmatch(filename) or Path(filename).name != filename:
@@ -472,16 +598,44 @@ class DurableWriter:
         )
 
     def _flush(self, connection: sqlite3.Connection) -> None:
+        """Make the appended records durable, and only then count them as written.
+
+        The batch is taken before the attempt. A failed sync can report success when it is
+        repeated, so a later flush proves nothing about records of a failed one.
+        """
+
+        records, size, last_write_utc = self._unconfirmed
+        self._unconfirmed = (0, 0, None)
         self.archive.flush()
         connection.commit()
         self._last_flush = self.clock.monotonic()
         self._last_flush_utc = utc_now_iso(self.clock)
+        with self._state_lock:
+            # A close that gave up waiting has already reported these records as dropped.
+            if records and not self._writer_done:
+                self.written += records
+                self.bytes_written += size
+                self._last_write_utc = last_write_utc
 
     def _run(self) -> None:
-        connection = sqlite3.connect(self.session_dir / "ledger.sqlite3")
-        batch = 0
         try:
-            while not self.stop_event.is_set() or not self.queue.empty():
+            connection = sqlite3.connect(self.session_dir / "ledger.sqlite3")
+            try:
+                connection.execute("PRAGMA synchronous=FULL")
+                self._drain(connection)
+            finally:
+                connection.close()
+        except Exception as error:
+            self._set_fatal(error)
+        finally:
+            with self._state_lock:
+                self._writer_done = True
+
+    def _drain(self, connection: sqlite3.Connection) -> None:
+        try:
+            while not self._writer_done and (
+                not self.stop_event.is_set() or not self.queue.empty()
+            ):
                 try:
                     item = self.queue.get(timeout=0.25)
                 except queue.Empty:
@@ -495,62 +649,98 @@ class DurableWriter:
                     bytes_written = self.archive.append(item.channel, item.serialized)
                     if item.channel == "trades":
                         TradeLedger.insert(connection, item.payload)
-                    with self._state_lock:
-                        self.written += 1
-                        self.bytes_written += bytes_written
-                        self._last_write_utc = utc_now_iso(self.clock)
-                    batch += 1
+                    records, size, _ = self._unconfirmed
+                    self._unconfirmed = (
+                        records + 1,
+                        size + bytes_written,
+                        utc_now_iso(self.clock),
+                    )
                     if (
-                        batch >= 1000
+                        records + 1 >= 1000
                         or self.clock.monotonic() - self._last_flush
                         >= self.config.flush_interval_seconds
                     ):
                         self._flush(connection)
-                        batch = 0
                 finally:
                     self.queue.task_done()
+        except StorageIntegrityError as error:
+            # The ledger refused one trade; the records before it are intact.
+            self._set_fatal(error)
         except Exception as error:
+            # A failed rotation or a rolled back transaction can take earlier records with it.
+            self._unconfirmed = (0, 0, None)
             self._set_fatal(error)
         finally:
             try:
                 self._flush(connection)
             except Exception as error:
                 self._set_fatal(error)
-            connection.close()
 
     def close(self, status: str = "completed") -> str:
-        with self._state_lock:
+        """Refuse new records, drain the queue, and seal the manifest with the final status."""
+
+        with self._close_lock:
             if self._closed:
                 return self._final_status or status
+            return self._shut_down(status)
+
+    def _stop_writer(self) -> ArchiveHealth:
+        deadline = time.monotonic() + self.config.close_timeout_seconds
+        with self._producers_idle:
+            self._closing = True
+            # Producers admitted earlier still hold a bounded put; the queue is final after them.
+            self._producers_idle.wait_for(
+                lambda: self._active_producers == 0, timeout=self.config.close_timeout_seconds
+            )
         self.stop_event.set()
-        self.thread.join(timeout=self.config.close_timeout_seconds)
+        self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
         if self.thread.is_alive():
+            # The writer may be blocked inside the archive, so its handles are left to it.
             self._set_fatal(
                 f"journal writer did not stop within {self.config.close_timeout_seconds} seconds"
             )
-        archive_health = self.archive.close()
+            with self._state_lock:
+                self._writer_done = True
+            return self.archive.health_snapshot()
+        try:
+            return self.archive.close()
+        except Exception as error:
+            self._set_fatal(error)
+            return self.archive.health_snapshot()
+
+    def _shut_down(self, status: str) -> str:
+        archive_health = self._stop_writer()
+        with self._state_lock:
+            lost = self._lost_locked()
+        if lost:
+            self._set_fatal(f"{lost} accepted records were not written")
         if not archive_health.healthy:
-            self._set_fatal("; ".join(archive_health.compression_errors))
+            self._set_fatal("; ".join(archive_health.errors))
         with self._state_lock:
             final_status = status if self._fatal is None else "logger_failed"
         try:
-            self.update_manifest(
-                status=final_status,
-                stopped_utc=utc_now_iso(self.clock),
-                records_written=self.written,
-                bytes_written=self.bytes_written,
-                dropped_records=self.dropped_records,
-                sanitized_nonfinite=self.sanitized_nonfinite,
-                rejected_records=self.rejected_records,
-                last_record_error=self._last_record_error,
-                logger_error=self._fatal,
-                last_write_utc=self._last_write_utc,
-                last_durable_flush_utc=self._last_flush_utc,
-                archive_health={
-                    "healthy": archive_health.healthy,
-                    "compression_errors": list(archive_health.compression_errors),
-                },
+            damage = self._merge_manifest(
+                {
+                    "status": final_status,
+                    "stopped_utc": utc_now_iso(self.clock),
+                    "records_written": self.written,
+                    "bytes_written": self.bytes_written,
+                    "dropped_records": self.dropped_records,
+                    "sanitized_nonfinite": self.sanitized_nonfinite,
+                    "rejected_records": self.rejected_records,
+                    "last_record_error": self._last_record_error,
+                    "logger_error": self._fatal,
+                    "last_write_utc": self._last_write_utc,
+                    "last_durable_flush_utc": self._last_flush_utc,
+                    "archive_health": {
+                        "healthy": archive_health.healthy,
+                        "compression_errors": list(archive_health.compression_errors),
+                        "integrity_errors": list(archive_health.integrity_errors),
+                    },
+                }
             )
+            if damage is not None:
+                final_status = "logger_failed"
         except Exception as error:
             final_status = "logger_failed"
             self._set_fatal(f"manifest finalization failed: {error!r}")
@@ -571,7 +761,7 @@ class DurableWriter:
             return {
                 "healthy": alive
                 and self._fatal is None
-                and not self._closed
+                and not self._closing
                 and archive_health.healthy,
                 "writer_alive": alive,
                 "fatal": self._fatal,
@@ -579,14 +769,14 @@ class DurableWriter:
                 "records": self.written,
                 "bytes": self.bytes_written,
                 "queue": self.queue.qsize(),
-                "dropped_records": self.dropped_records,
+                "dropped_records": self._refused + self._lost_locked(),
                 "sanitized_nonfinite": self.sanitized_nonfinite,
                 "rejected_records": self.rejected_records,
                 "last_record_error": self._last_record_error,
                 "last_write_utc": self._last_write_utc,
                 "last_durable_flush_utc": self._last_flush_utc,
                 "archive_healthy": archive_health.healthy,
-                "archive_errors": list(archive_health.compression_errors),
+                "archive_errors": list(archive_health.errors),
             }
 
     @property
@@ -594,7 +784,7 @@ class DurableWriter:
         return bool(self.health_snapshot()["healthy"])
 
 
-# Transitional alias for users of the late NEOT storage API.
+# Alias kept for callers that use the earlier class name.
 DurableStorage = DurableWriter
 
 
@@ -608,9 +798,12 @@ __all__ = [
     "StorageError",
     "StorageFailure",
     "StorageIntegrityError",
+    "StorageRecordError",
+    "StorageReplaceError",
     "SystemClock",
     "TradeLedger",
     "atomic_write_json",
     "sanitize_json_value",
+    "utc_now",
     "utc_now_iso",
 ]

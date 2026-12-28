@@ -1,3 +1,5 @@
+# Illustrative configuration layout only: the package does not load this file itself.
+
 [store]
 # Local runtime path. Keep the real value outside version control.
 root = "./local-corpus"
@@ -16,8 +18,8 @@ period_end_exclusive = "2026-09-02"
 
 [[sealed_ranges]]
 name = "example_protected_block"
-start_inclusive = "2023-10-15"
-end_exclusive = "2023-12-10"
+start_inclusive = "2020-01-01"
+end_exclusive = "2020-02-01"
 
 [retry]
 attempts = 5
@@ -25,8 +27,11 @@ base_delay_seconds = 1.0
 maximum_delay_seconds = 30.0
 timeout_seconds = 90.0
 block_bytes = 4194304
+# Largest single download, enforced while the body is being received.
+maximum_bytes = 17179869184
 
 [audit]
-max_members = 1000000
-max_uncompressed_bytes = 2199023255552
+max_members = 100000
+max_uncompressed_bytes = 68719476736
 max_expansion_ratio = 1000.0
+ratio_exempt_bytes = 67108864

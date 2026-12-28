@@ -1,6 +1,9 @@
+# Illustrative configuration layout only: the package does not load this file itself.
+
 [binance]
 rest_base_url = "https://fapi.binance.com"
-websocket_base_url = "wss://fstream.binance.com/ws"
+# Host only: order-book streams are read from /public, all others from /market.
+websocket_base_url = "wss://fstream.binance.com"
 streams = [
   "btcusdt@aggTrade",
   "btcusdt@bookTicker",

@@ -1,3 +1,5 @@
+# Illustrative configuration layout only: the package does not load this file itself.
+
 [labels]
 horizon_ns = 900000000000
 entry_delay_ns = 0

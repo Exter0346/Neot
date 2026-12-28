@@ -171,7 +171,9 @@ def test_07_no_barrier_hit_is_censored() -> None:
     assert result.first_passage.hit_time_ns is None
 
 
-def test_08_dual_hit_at_same_timestamp_is_ambiguous() -> None:
+def test_08_only_the_last_quote_of_a_timestamp_is_executable() -> None:
+    # The 101.2/101.4 quote would pay LONG but is replaced within its own timestamp.
+    # SHORT: (99.9 - 98.8) / 99.9 = 110.11 bps at the last quote.
     result = labels(
         [
             event(0, 99.9, 100.1, 0),
@@ -180,8 +182,10 @@ def test_08_dual_hit_at_same_timestamp_is_ambiguous() -> None:
             event(10 * SECOND, 99.9, 100.1, 3),
         ]
     )
-    assert result.first_passage.outcome is PassageOutcome.AMBIGUOUS
-    assert result.first_passage.long_hit_time_ns == result.first_passage.short_hit_time_ns
+    assert result.first_passage.outcome is PassageOutcome.SHORT_FIRST
+    assert result.first_passage.long_hit_time_ns is None
+    assert result.first_passage.short_hit_time_ns == 5 * SECOND
+    assert result.first_passage.short_peak_bps == pytest.approx(110.11011011011011)
 
 
 def test_09_input_order_does_not_change_outcome() -> None:
@@ -212,9 +216,8 @@ def test_11_stale_terminal_quote_fails_closed() -> None:
 
 
 def test_12_ready_quote_without_payload_is_rejected() -> None:
-    rows = [event(0, None, None, 0), event(10 * SECOND, 101.0, 101.2, 1)]
-    with pytest.raises(LabelContractError, match="requires payload"):
-        labels(rows)
+    with pytest.raises(ValueError, match=r"requires (a )?payload"):
+        labels([event(0, None, None, 0), event(10 * SECOND, 101.0, 101.2, 1)])
 
 
 def test_13_ohlc_high_low_are_never_used_as_executable_path() -> None:

@@ -1,1 +1,1 @@
-{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1000,"T":999,"s":"BTCUSDT","a":42,"p":"100.0","q":"0.25","m":false}}
+{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1000,"a":42,"s":"BTCUSDT","p":"100.0","q":"0.25","nq":"0.25","f":70,"l":71,"T":999,"m":false,"st":1}}

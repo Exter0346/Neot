@@ -20,6 +20,8 @@ def test_synthetic_fixture_to_filtered_manifest() -> None:
                     {"path": "BTCUSDT/aggTrades-2026-09-01-copy.zip"},
                     {"path": "SOLUSDT/aggTrades-2026-09-02.zip"},
                     {"path": "SOLUSDT/aggTrades-2026-09-02-duplicate.zip"},
+                    {"path": "SOLUSDT/aggTrades-2026-09-02-13.zip"},
+                    {"path": "SOLUSDT/aggTrades-2026-09-02_001.zip"},
                 ],
             },
             "okx_new": {
@@ -36,7 +38,10 @@ def test_synthetic_fixture_to_filtered_manifest() -> None:
         created_at=dt.datetime(2026, 10, 1, tzinfo=dt.UTC),
     )
     encoded = json.dumps(result.manifest, sort_keys=True)
-    assert result.report["accepted_files"] == 2
+    assert result.report["accepted_files"] == 4
+    assert result.report["rejected_exact_semantic_duplicates"] == 2
     assert "SOLUSDT/aggTrades-2026-09-02-duplicate.zip" in encoded
     assert "SOLUSDT/aggTrades-2026-09-02.zip" not in encoded
+    assert "SOLUSDT/aggTrades-2026-09-02-13.zip" in encoded
+    assert "SOLUSDT/aggTrades-2026-09-02_001.zip" in encoded
     assert '"okx_new"' in encoded

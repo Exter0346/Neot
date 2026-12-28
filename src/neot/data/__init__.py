@@ -19,10 +19,13 @@ from neot.data.canonical_events import (
     causal_order_key,
     deterministic_event_id,
     gap_event,
+    normalize_sequence,
     sort_causal,
+    state_key,
     stream_key,
 )
 from neot.data.causal_flow import (
+    FlowGap,
     FlowReconstruction,
     FlowReconstructionError,
     FlowTrade,
@@ -55,6 +58,8 @@ from neot.data.causal_panel import (
     write_panel,
 )
 from neot.data.contracts import (
+    MAX_CLOCK_SKEW_NS,
+    ORDER_BOOK_CHANNELS,
     SCHEMA_VERSION,
     CausalEvent,
     Channel,
@@ -78,6 +83,8 @@ from neot.data.semantic_coverage import (
 
 __all__ = [
     "FEATURE_WHITELIST",
+    "MAX_CLOCK_SKEW_NS",
+    "ORDER_BOOK_CHANNELS",
     "PANEL_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "ArtifactFingerprint",
@@ -94,6 +101,7 @@ __all__ = [
     "ContractError",
     "CoverageRecord",
     "CoverageSnapshot",
+    "FlowGap",
     "FlowReconstruction",
     "FlowReconstructionError",
     "FlowTrade",
@@ -127,6 +135,7 @@ __all__ = [
     "fixed_band_summary",
     "gap_event",
     "infer_identity",
+    "normalize_sequence",
     "read_panel",
     "reconstruct_flow",
     "reconstruct_l2",
@@ -134,6 +143,7 @@ __all__ = [
     "semantic_key",
     "sha256_file",
     "sort_causal",
+    "state_key",
     "stream_key",
     "validate_cache_directory",
     "validate_panel",

@@ -1,8 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "neot://contracts/causal-market/v1",
+  "$id": "neot://contracts/causal-market/v2",
   "title": "NEOT causal market event envelope v2",
   "description": "Availability, readiness, age, gap and reset are explicit. Missing payloads are null, never numeric zero.",
+  "$comment": "An integer is written without a fraction or an exponent: 5.0 is not a valid time, although generic JSON Schema validators treat it as an integer. The Python contract also enforces rules between fields that JSON Schema cannot express: channel_age_ms covers the publication delay, receive time precedes event time by at most the clock-skew bound, all times share one unit, and a candle window is ordered and closed by the event time.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -205,6 +206,9 @@
         "properties": {
           "channel_available": {
             "const": true
+          },
+          "payload": {
+            "type": "object"
           }
         }
       }
@@ -261,16 +265,19 @@
         "properties": {
           "channel": {
             "const": "candle"
+          },
+          "payload": {
+            "type": "object"
           }
         },
         "required": [
-          "channel"
+          "channel",
+          "payload"
         ]
       },
       "then": {
         "properties": {
           "payload": {
-            "type": "object",
             "required": [
               "window_start_ns",
               "window_end_ns"

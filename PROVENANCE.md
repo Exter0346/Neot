@@ -30,6 +30,8 @@ and synthetic-fixture tests.
   exchange response is included.
 - Historical implementations affected by confirmed future leakage were not accepted as
   canonical source without causal repair.
+- `tests/fixtures/captured` holds a few recorded public Binance market-data frames that check the
+  wire format. All other fixtures are synthetic.
 - No third-party source code is vendored.
 - External packages are installed as dependencies and retain their own licenses.
 - Binance examples call documented public market-data interfaces only; no Binance source code is

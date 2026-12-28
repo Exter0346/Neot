@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -19,9 +18,13 @@ from neot.data.contracts import CausalEvent, Channel, MarketType
 from neot.simulation.replay import (
     ExecutableQuote,
     ExecutionPolicy,
+    QuoteObservation,
     ReplayContractError,
     Side,
-    executable_quote_from_event,
+    UnsupportedMarketError,
+    is_stream_lost,
+    observe_quote,
+    require_linear_market,
     round_trip_utility,
 )
 
@@ -41,7 +44,6 @@ class PassageOutcome(StrEnum):
     LONG_FIRST = "LONG_FIRST"
     SHORT_FIRST = "SHORT_FIRST"
     NO_HIT = "NO_HIT"
-    AMBIGUOUS = "AMBIGUOUS"
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,10 +74,9 @@ class ObservationPrefix:
     def __post_init__(self) -> None:
         if self.decision_time_ns < 0:
             raise LabelContractError("decision_time_ns cannot be negative")
-        for name, values in (
-            ("feature_event_times_ns", self.feature_event_times_ns),
-            ("feature_observed_times_ns", self.feature_observed_times_ns),
-        ):
+        for name in ("feature_event_times_ns", "feature_observed_times_ns"):
+            values = tuple(getattr(self, name))
+            object.__setattr__(self, name, values)
             if any(value < 0 for value in values):
                 raise LabelContractError(f"{name} cannot contain negative timestamps")
             if any(value > self.decision_time_ns for value in values):
@@ -171,101 +172,88 @@ class SameFutureOutcomeComparison:
 
 @dataclass(frozen=True, slots=True)
 class _QuoteRecord:
-    timestamp_ns: int
-    quote: ExecutableQuote | None
-    declared_age_ns: int | None
     event_id: str
+    observation: QuoteObservation
+
+    @property
+    def quote(self) -> ExecutableQuote:
+        return self.observation.quote
 
 
-class _QuoteTape:
-    def __init__(self, events: Iterable[CausalEvent], instrument: Instrument) -> None:
-        records: list[_QuoteRecord] = []
-        ordered = sort_causal(events)
-        consumed = [
-            event
-            for event in ordered
-            if event.exchange == instrument.exchange
-            and event.market_type is instrument.market_type
-            and event.canonical_symbol == instrument.canonical_symbol
-        ]
-        validate_consumed_streams(consumed, frozenset({Channel.BOOK_TICKER}))
-        for event in ordered:
-            if (
-                event.exchange != instrument.exchange
-                or event.market_type is not instrument.market_type
-                or event.canonical_symbol != instrument.canonical_symbol
-                or event.channel is not Channel.BOOK_TICKER
-            ):
-                continue
-            if (
-                not event.channel_available
-                or not event.channel_ready
-                or event.reset_required
-                or event.gap_before
-            ):
-                records.append(_QuoteRecord(event.knowledge_time_ns, None, None, event.event_id))
-                continue
-            try:
-                quote = executable_quote_from_event(event)
-            except ReplayContractError as exc:
-                raise LabelContractError(str(exc)) from exc
-            if event.channel_age_ms is None:
-                raise LabelContractError("ready quote requires explicit channel_age_ms")
-            age_ns = int(event.channel_age_ms * 1_000_000.0)
-            records.append(_QuoteRecord(event.knowledge_time_ns, quote, age_ns, event.event_id))
-        if not records:
-            raise LabelContractError("no canonical BOOK_TICKER events for instrument")
-        self._records = tuple(records)
-        self._times = tuple(record.timestamp_ns for record in records)
+def _quote_path(
+    events: Iterable[CausalEvent],
+    instrument: Instrument,
+    entry_time_ns: int,
+    terminal_time_ns: int,
+    max_age_ns: int,
+) -> tuple[_QuoteRecord, ...]:
+    """Return one fresh quote per timestamp from the as-of entry quote to the horizon.
 
-    def asof(self, timestamp_ns: int, max_age_ns: int) -> ExecutableQuote:
-        index = bisect_right(self._times, timestamp_ns) - 1
-        if index < 0:
-            raise LabelContractError("no executable quote at requested timestamp")
-        record = self._records[index]
-        if record.quote is None or record.declared_age_ns is None:
-            raise LabelContractError("quote stream is unavailable after gap/reset")
-        effective_age = record.declared_age_ns + timestamp_ns - record.timestamp_ns
-        if effective_age < 0 or effective_age > max_age_ns:
-            raise LabelContractError("executable quote is stale")
-        return record.quote
+    An order at a timestamp sees only its last quote, exactly as in Replay, so earlier
+    quotes of the same timestamp are not part of the path.  Events outside this window
+    are never parsed.
+    """
 
-    def quote_times(self, start_exclusive_ns: int, end_inclusive_ns: int) -> tuple[int, ...]:
-        left = bisect_right(self._times, start_exclusive_ns)
-        right = bisect_right(self._times, end_inclusive_ns)
-        return tuple(sorted(set(self._times[left:right])))
+    candidates = [
+        event
+        for event in events
+        if event.channel is Channel.BOOK_TICKER
+        and event.exchange == instrument.exchange
+        and event.market_type is instrument.market_type
+        and event.canonical_symbol == instrument.canonical_symbol
+        and event.knowledge_time_ns <= terminal_time_ns
+    ]
+    if not candidates:
+        raise LabelContractError("no canonical BOOK_TICKER events for instrument by the horizon")
+    known = [event.knowledge_time_ns for event in candidates]
+    entry_known = max((time for time in known if time <= entry_time_ns), default=None)
+    if entry_known is None:
+        raise LabelContractError("no executable quote at requested timestamp")
+    window = sort_causal(event for event in candidates if event.knowledge_time_ns >= entry_known)
+    validate_consumed_streams(window, frozenset({Channel.BOOK_TICKER}))
 
-    def quotes_at(self, timestamp_ns: int, max_age_ns: int) -> tuple[ExecutableQuote, ...]:
-        left = bisect_right(self._times, timestamp_ns - 1)
-        right = bisect_right(self._times, timestamp_ns)
-        records = self._records[left:right]
-        if not records:
-            return (self.asof(timestamp_ns, max_age_ns),)
-        if any(record.quote is None for record in records):
-            raise LabelContractError("quote stream has a gap/reset on outcome timestamp")
-        quotes: list[ExecutableQuote] = []
-        for record in records:
-            assert record.quote is not None
-            assert record.declared_age_ns is not None
-            if record.declared_age_ns > max_age_ns:
-                raise LabelContractError("executable quote is stale")
-            quotes.append(record.quote)
-        return tuple(quotes)
+    settled: dict[int, CausalEvent] = {}
+    for event in window:
+        if event.knowledge_time_ns > entry_time_ns and is_stream_lost(event):
+            raise LabelContractError("gap/reset or unusable quote inside the horizon")
+        settled[event.knowledge_time_ns] = event
+    records: list[_QuoteRecord] = []
+    for timestamp, event in settled.items():
+        try:
+            observation = observe_quote(event)
+        except ReplayContractError as exc:
+            raise LabelContractError(str(exc)) from exc
+        if observation is None:
+            raise LabelContractError(
+                "no executable quote: gap/reset, unusable, or locked or crossed book"
+            )
+        if records:
+            _require_fresh(records[-1], timestamp, max_age_ns)
+        records.append(_QuoteRecord(event.event_id, observation))
+        _require_fresh(records[-1], max(timestamp, entry_time_ns), max_age_ns)
+    _require_fresh(records[-1], terminal_time_ns, max_age_ns)
+    return tuple(records)
 
-    def path_fingerprint(self, start_ns: int, end_ns: int) -> str:
-        rows = [
-            {
-                "t": record.timestamp_ns,
-                "event_id": record.event_id,
-                "bid": None if record.quote is None else record.quote.bid,
-                "ask": None if record.quote is None else record.quote.ask,
-                "age": record.declared_age_ns,
-            }
-            for record in self._records
-            if start_ns <= record.timestamp_ns <= end_ns
-        ]
-        encoded = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(encoded).hexdigest()
+
+def _require_fresh(record: _QuoteRecord, now_ns: int, max_age_ns: int) -> None:
+    if not record.observation.is_fresh(now_ns, max_age_ns):
+        raise LabelContractError("executable quote is stale beyond max_quote_age_ns")
+
+
+def _path_fingerprint(path: Iterable[_QuoteRecord], start_ns: int) -> str:
+    rows = [
+        {
+            "t": record.quote.timestamp_ns,
+            "event_id": record.event_id,
+            "bid": record.quote.bid,
+            "ask": record.quote.ask,
+            "age": record.observation.declared_age_ns,
+        }
+        for record in path
+        if record.quote.timestamp_ns >= start_ns
+    ]
+    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def utility_bps(
@@ -295,11 +283,16 @@ def build_executable_labels(
     """Build terminal and first-passage labels from one causal quote path."""
 
     policy = execution if execution is not None else ExecutionPolicy()
-    tape = _QuoteTape(events, instrument)
+    try:
+        for side in Side:
+            require_linear_market(instrument.market_type, side)
+    except UnsupportedMarketError as exc:
+        raise LabelContractError(str(exc)) from exc
     entry_time = observation.decision_time_ns + spec.entry_delay_ns
     terminal_time = entry_time + spec.horizon_ns
-    entry_quote = tape.asof(entry_time, policy.max_quote_age_ns)
-    terminal_quote = tape.asof(terminal_time, policy.max_quote_age_ns)
+    path = _quote_path(events, instrument, entry_time, terminal_time, policy.max_quote_age_ns)
+    entry_quote = path[0].quote
+    terminal_quote = path[-1].quote
     long_usd = round_trip_utility(Side.LONG, entry_quote, terminal_quote, spec.notional_usd, policy)
     short_usd = round_trip_utility(
         Side.SHORT, entry_quote, terminal_quote, spec.notional_usd, policy
@@ -308,7 +301,7 @@ def build_executable_labels(
     short_bps = short_usd / spec.notional_usd * 10_000.0
     terminal_side = _terminal_side(long_bps, short_bps, spec)
     terminal = TerminalLabel(terminal_side, long_usd, short_usd, long_bps, short_bps)
-    passage = _first_passage(tape, entry_quote, entry_time, terminal_time, spec, policy)
+    passage = _first_passage(path, entry_time, spec, policy)
     key = OutcomeKey(
         instrument=instrument,
         decision_time_ns=observation.decision_time_ns,
@@ -327,7 +320,7 @@ def build_executable_labels(
         barrier_bps=spec.barrier_bps,
         terminal_min_utility_bps=spec.terminal_min_utility_bps,
         tie_tolerance_bps=spec.tie_tolerance_bps,
-        future_path_sha256=tape.path_fingerprint(entry_time, terminal_time),
+        future_path_sha256=_path_fingerprint(path, entry_time),
     )
     return ExecutableLabels(key, entry_quote, terminal_quote, terminal, passage)
 
@@ -367,39 +360,32 @@ def _terminal_side(long_bps: float, short_bps: float, spec: ExecutableLabelSpec)
 
 
 def _first_passage(
-    tape: _QuoteTape,
-    entry_quote: ExecutableQuote,
+    path: tuple[_QuoteRecord, ...],
     entry_time_ns: int,
-    terminal_time_ns: int,
     spec: ExecutableLabelSpec,
     execution: ExecutionPolicy,
 ) -> FirstPassageLabel:
+    entry_quote = path[0].quote
+    if len(path) == 1:
+        raise LabelContractError("future path has no executable quote after entry")
     long_hit: int | None = None
     short_hit: int | None = None
     long_peak = -math.inf
     short_peak = -math.inf
-    for timestamp in tape.quote_times(entry_time_ns, terminal_time_ns):
-        long_hit_here = False
-        short_hit_here = False
-        for quote in tape.quotes_at(timestamp, execution.max_quote_age_ns):
-            long_value = utility_bps(Side.LONG, entry_quote, quote, spec, execution)
-            short_value = utility_bps(Side.SHORT, entry_quote, quote, spec, execution)
-            long_peak = max(long_peak, long_value)
-            short_peak = max(short_peak, short_value)
-            long_hit_here |= long_value >= spec.barrier_bps
-            short_hit_here |= short_value >= spec.barrier_bps
-        if long_hit is None and long_hit_here:
-            long_hit = timestamp
-        if short_hit is None and short_hit_here:
-            short_hit = timestamp
-    if long_peak == -math.inf or short_peak == -math.inf:
-        raise LabelContractError("future path has no executable quote after entry")
+    for record in path[1:]:
+        quote = record.quote
+        long_value = utility_bps(Side.LONG, entry_quote, quote, spec, execution)
+        short_value = utility_bps(Side.SHORT, entry_quote, quote, spec, execution)
+        long_peak = max(long_peak, long_value)
+        short_peak = max(short_peak, short_value)
+        if long_hit is None and long_value >= spec.barrier_bps:
+            long_hit = quote.timestamp_ns
+        if short_hit is None and short_value >= spec.barrier_bps:
+            short_hit = quote.timestamp_ns
+    # One quote cannot pay both sides, so the two hits never share a timestamp.
     if long_hit is None and short_hit is None:
         outcome = PassageOutcome.NO_HIT
         hit = None
-    elif long_hit is not None and short_hit is not None and long_hit == short_hit:
-        outcome = PassageOutcome.AMBIGUOUS
-        hit = long_hit
     elif short_hit is None or (long_hit is not None and long_hit < short_hit):
         outcome = PassageOutcome.LONG_FIRST
         hit = long_hit
